@@ -3325,10 +3325,12 @@ RunVideoTool(title, videos, toolArgs, outputPattern, actionName) {
     ; 经 cmd 收集 stderr：Python 没能写日志时（找不到 python、启动即报错）也能显示原因
     commandLine := A_ComSpec . ' /c "' . commandLine . ' 2>"' . errPath . '""'
 
-    ToolTip("正在" . actionName . " " . videos.Length . " 个视频，长视频需要一些时间，请稍候…")
+    isGif := InStr(toolArgs, "gif") = 1
+    busy := ModernPanelBusyShow(isGif ? "正在转为 GIF" : "正在" . actionName . "视频"
+        , videos.Length . " 个视频 · 长视频需要一些时间，请稍候", Chr(isGif ? 0xEB9F : 0xE714), isGif ? "green" : "blue")
     try {
         exitCode := RunWait(commandLine, , "Hide")
-        ToolTip()
+        ModernPanelBusyClose(busy)
         report := FileExist(logPath) ? FileRead(logPath, "UTF-8") : ""
         if (exitCode != 0 || report = "") {
             if (report = "") {
@@ -3343,7 +3345,7 @@ RunVideoTool(title, videos, toolArgs, outputPattern, actionName) {
         else
             MsgBox(report, title, "Iconi")
     } catch as err {
-        ToolTip()
+        ModernPanelBusyClose(busy)
         MsgBox(title . "失败：`n`n" . err.Message, title, "Icon!")
     } finally {
         for _, tempPath in [logPath, errPath]
@@ -3988,10 +3990,10 @@ ConvertSelectedHtmlFilesToPdf() {
     ; 经 cmd 收集 stderr：Python 没能写结果时（找不到 python、启动即报错）也能显示原因
     commandLine := A_ComSpec . ' /c "' . commandLine . ' 2>"' . errPath . '""'
 
-    ToolTip("正在用 Edge 把网页转换为 PDF，请稍候…")
+    busy := ModernPanelBusyShow("正在把网页转为 PDF", htmlFiles.Length . " 个网页 · 用 Edge 打印，请稍候", Chr(0xE8A5), "orange")
     try {
         exitCode := RunWait(commandLine, , "Hide")
-        ToolTip()
+        ModernPanelBusyClose(busy)
         report := FileExist(reportPath) ? FileRead(reportPath, "UTF-8") : ""
         successList := []
         failedList := []
@@ -4018,7 +4020,7 @@ ConvertSelectedHtmlFilesToPdf() {
             TrayTip("已将 " . successList.Length . " 个网页转换为 PDF。", title, 1)
         }
     } catch as err {
-        ToolTip()
+        ModernPanelBusyClose(busy)
         MsgBox("HTML 转 PDF 失败：`n`n" . err.Message, title, "Icon!")
     } finally {
         for _, tempFile in [reportPath, errPath]

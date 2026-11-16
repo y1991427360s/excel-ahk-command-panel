@@ -614,7 +614,7 @@ ModernPanelDrawElement(graphics, x, y, width, height, text, style, scale, isGlas
     ; 0x1000 NoWrap；样式带 lineLimit 时换行文字只画完整的行（0x2000 LineLimit），放不下的以省略号结尾
     formatFlags := style["wrap"] ? ((style.Has("lineLimit") && style["lineLimit"]) ? 0x2000 : 0) : 0x1000
     DllCall("gdiplus\GdipCreateStringFormat", "Int", formatFlags, "Int", 0, "Ptr*", &format)
-    DllCall("gdiplus\GdipSetStringFormatAlign", "Ptr", format, "Int", style["align"] = "left" ? 0 : 1)
+    DllCall("gdiplus\GdipSetStringFormatAlign", "Ptr", format, "Int", style["align"] = "left" ? 0 : style["align"] = "right" ? 2 : 1)
     DllCall("gdiplus\GdipSetStringFormatLineAlign", "Ptr", format, "Int", style["wrap"] ? 0 : 1)
     DllCall("gdiplus\GdipSetStringFormatTrimming", "Ptr", format, "Int", 3)   ; EllipsisCharacter
     DllCall("gdiplus\GdipCreateSolidFill", "UInt", ModernPanelArgb(style["text"]), "Ptr*", &textBrush)
@@ -1014,4 +1014,102 @@ ModernPanelOnSetCursor(wParam, lParam, msg, hwnd) {
         DllCall("SetCursor", "Ptr", DllCall("LoadCursor", "Ptr", 0, "Ptr", 32649, "Ptr")) ; IDC_HAND
         return 1
     }
+}
+
+; ---------- 长任务进度卡片（柔彩卡片风格） ----------
+; 替代 ToolTip 的“正在处理，请稍候”提示：屏幕中上方一张不抢焦点的小窗，淡彩卡片 + 同色系图标 +
+; 计时 + 来回流动的进度条。RunWait 期间定时器照常运行，动画和计时不会停。
+; tone 取 blue / green / purple / orange / pink / teal，配色与“柔彩卡片风格”配色表一致。
+ModernPanelBusyShow(title, detail := "", icon := "", tone := "blue") {
+    static tones := Map("blue", ["EEF4FE", "3B82F6"], "green", ["ECF8F0", "22A55B"], "purple", ["F3EFFD", "8B5CF6"]
+        , "orange", ["FEF3EA", "EE8A2F"], "pink", ["FDEFF4", "E0558C"], "teal", ["E9F7F6", "14A39A"])
+    colors := ModernPanelColors()
+    pair := tones.Has(tone) ? tones[tone] : tones["blue"]
+    w := 400, h := 124
+    ui := ModernPanelCreate(title, "-Caption +ToolWindow +AlwaysOnTop +E0x08000000", true)
+    try DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", ui["gui"].Hwnd, "UInt", 34, "UInt*", ModernPanelColorRef(colors["tileBorder"]), "UInt", 4)
+    ui["busyStart"] := A_TickCount
+    ui["busyMain"] := pair[2]
+
+    card := ModernPanelStyle(pair[1], colors["text"])
+    card["radius"] := 14
+    card["shadow"] := 1
+    cardElement := ModernPanelAddElement(ui, 14, 12, w - 28, h - 26, "", card)
+    cardElement["draw"] := ModernPanelBusyDraw.Bind(ui, icon != "" ? icon : Chr(0xE768))
+    ModernPanelLabelAt(ui, 86, 26, 210, 24, title, ModernPanelTextStyle(colors["text"], 11, true))
+    ui["busyTime"] := ModernPanelLabelAt(ui, 296, 26, 74, 24, "0:00", ModernPanelTextStyle(colors["secondary"], 9, false, "right"))
+    ModernPanelLabelAt(ui, 86, 52, 284, 20, detail, ModernPanelTextStyle(colors["secondary"], 9))
+
+    ; 显示在鼠标所在屏幕的中上方，不抢当前窗口焦点
+    scale := A_ScreenDPI / 96
+    CoordMode("Mouse", "Screen")
+    MouseGetPos(&mx, &my)
+    monitor := DllCall("MonitorFromPoint", "Int64", (my << 32) | (mx & 0xFFFFFFFF), "UInt", 2, "Ptr")
+    info := Buffer(40, 0)
+    NumPut("UInt", 40, info)
+    DllCall("GetMonitorInfo", "Ptr", monitor, "Ptr", info)
+    left := NumGet(info, 20, "Int"), top := NumGet(info, 24, "Int")
+    right := NumGet(info, 28, "Int"), bottom := NumGet(info, 32, "Int")
+    x := left + (right - left - Round(w * scale)) // 2
+    y := top + Round((bottom - top) * 0.22)
+    ui["gui"].Show("NA x" . x . " y" . y . " w" . w . " h" . h)
+
+    ui["busyTimer"] := ModernPanelBusyTick.Bind(ui)
+    SetTimer(ui["busyTimer"], 30)
+    return ui
+}
+
+ModernPanelBusyTick(ui) {
+    seconds := (A_TickCount - ui["busyStart"]) // 1000
+    ui["busyTime"]["text"] := (seconds >= 3600 ? seconds // 3600 . ":" . Format("{:02}", Mod(seconds // 60, 60)) : seconds // 60)
+        . ":" . Format("{:02}", Mod(seconds, 60))
+    ModernPanelInvalidate(ui)
+}
+
+; 卡片上的自绘部分：左侧白色圆形徽章 + 主色图标，下方圆角轨道里一段主色来回流动。
+ModernPanelBusyDraw(ui, icon, graphics, scale) {
+    mainArgb := ModernPanelArgb(ui["busyMain"])
+    ; 徽章
+    badge := ModernPanelRoundPath(30 * scale, 30 * scale, 42 * scale, 42 * scale, 21 * scale)
+    ModernPanelFillPath(graphics, badge, 0xFFFFFFFF)
+    DllCall("gdiplus\GdipDeletePath", "Ptr", badge)
+    iconBrush := 0, iconFormat := 0
+    DllCall("gdiplus\GdipCreateStringFormat", "Int", 0x1000, "Int", 0, "Ptr*", &iconFormat)
+    DllCall("gdiplus\GdipSetStringFormatAlign", "Ptr", iconFormat, "Int", 1)
+    DllCall("gdiplus\GdipSetStringFormatLineAlign", "Ptr", iconFormat, "Int", 1)
+    DllCall("gdiplus\GdipCreateSolidFill", "UInt", mainArgb, "Ptr*", &iconBrush)
+    layout := Buffer(16)
+    NumPut("Float", 30 * scale, "Float", 30 * scale, "Float", 42 * scale, "Float", 42 * scale, layout)
+    DllCall("gdiplus\GdipDrawString", "Ptr", graphics, "WStr", icon, "Int", -1
+        , "Ptr", ModernPanelFont(15, false, "Segoe MDL2 Assets"), "Ptr", layout, "Ptr", iconFormat, "Ptr", iconBrush)
+    DllCall("gdiplus\GdipDeleteBrush", "Ptr", iconBrush)
+    DllCall("gdiplus\GdipDeleteStringFormat", "Ptr", iconFormat)
+
+    ; 进度条：轨道为主色 14% 透明度，流动段宽 32%，1.6 秒一个来回周期
+    trackX := 86, trackY := 84, trackW := 284, trackH := 5
+    track := ModernPanelRoundPath(trackX * scale, trackY * scale, trackW * scale, trackH * scale, trackH / 2 * scale)
+    ModernPanelFillPath(graphics, track, (0x24 << 24) | (mainArgb & 0xFFFFFF))
+    DllCall("gdiplus\GdipDeletePath", "Ptr", track)
+    phase := Mod(A_TickCount - ui["busyStart"], 1600) / 1600
+    eased := phase < 0.5 ? 2 * phase * phase : 1 - (-2 * phase + 2) ** 2 / 2
+    segW := trackW * 0.32
+    segX := trackX - segW + (trackW + segW) * eased
+    x1 := Max(trackX, segX), x2 := Min(trackX + trackW, segX + segW)
+    if (x2 - x1 > 1) {
+        seg := ModernPanelRoundPath(x1 * scale, trackY * scale, (x2 - x1) * scale, trackH * scale, trackH / 2 * scale)
+        ModernPanelFillPath(graphics, seg, mainArgb)
+        DllCall("gdiplus\GdipDeletePath", "Ptr", seg)
+    }
+}
+
+; 关闭进度卡片；可重复调用。
+ModernPanelBusyClose(ui) {
+    if (!IsObject(ui) || !ui.Has("busyTimer") || ui["busyTimer"] = "")
+        return
+    SetTimer(ui["busyTimer"], 0)
+    ui["busyTimer"] := ""
+    hwnd := ui["gui"].Hwnd
+    ModernPanelReleaseCanvas(ui)
+    ModernPanelRegistry().Delete(hwnd)
+    try ui["gui"].Destroy()
 }
