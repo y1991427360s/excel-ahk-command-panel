@@ -1118,7 +1118,31 @@ def _bring_cad_front(app):
         pass
 
 
+def _sel_handles(sel):
+    return ({str(r.get("h")) for r in sel.get("items") or []}
+            | {str(g.get("h")) for g in sel.get("geoms") or []})
+
+
+def _load_cached_sel(work):
+    p = Path(work) / "selection.json"
+    if not p.is_file():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def cmd_read(a, rep):
+    return read_selection(a, rep, allow_pick=a.pick, auto=False)
+
+
+def read_selection(a, rep, allow_pick, auto=False):
+    """读取 CAD 当前选择并写 selection.json。
+    auto=True（生成修改单 / 台账按钮前自动读取）时：
+      - CAD 有预选：与上次选区句柄完全相同则保留连续对话与撤销记录，否则按新选区重置；
+      - CAD 没有预选：同一张图里读过选区就沿用上次的（写入后 CAD 选择常被清掉，便于连续追问），
+        否则到 CAD 里现场框选。"""
     name, app = connect(a.app)
     doc = com_retry(lambda: app.ActiveDocument)
     if not wait_idle(doc):
@@ -1128,6 +1152,10 @@ def cmd_read(a, rep):
     read_lsp = work / "read.lsp"
     read_out = work / "read_out.txt"
     t0 = time.time()
+    doc_name = str(com_retry(lambda: doc.FullName) or com_retry(lambda: doc.Name))
+    cached = _load_cached_sel(work) if auto else None
+    if cached is not None and cached.get("doc") != doc_name:
+        cached = None
 
     # 先极速读取 CAD 预选集（(ssget "_I")，不碰 PickfirstSelectionSet 避免清空预选）
     tok1 = uuid.uuid4().hex[:8]
@@ -1137,13 +1165,23 @@ def cmd_read(a, rep):
     picked = "已选中"
 
     if status == "EMPTY" or n == 0:
-        if not a.pick:
+        if cached is not None and (cached.get("items") or cached.get("geoms")):
+            rep.add(f"CAD 当前没有选中内容，沿用上次读取的选区：文字 {len(cached.get('items') or [])} 个"
+                    + (f"、基础几何 {len(cached.get('geoms') or [])} 个" if cached.get("geoms") else "")
+                    + "。要换范围请先在 CAD 里重新选中。")
+            return 0
+        if not allow_pick:
             rep.add("CAD 里没有选中的内容。请先在 CAD 里选中要改的文字（或框选一片），再点“读取选择”。")
             return 1
         _bring_cad_front(app)
-        tok2 = uuid.uuid4().hex[:8]
-        write_lsp(read_lsp, build_read_lisp(read_out, allow_pick=True, token=tok2), app_name=name)
-        lines = run_lisp_in_cad(doc, read_lsp, read_out, tok2, timeout=180.0)
+        flag = work / "waiting_pick.flag"
+        write_text(flag, "1")
+        try:
+            tok2 = uuid.uuid4().hex[:8]
+            write_lsp(read_lsp, build_read_lisp(read_out, allow_pick=True, token=tok2), app_name=name)
+            lines = run_lisp_in_cad(doc, read_lsp, read_out, tok2, timeout=180.0)
+        finally:
+            flag.unlink(missing_ok=True)
         status, n, items, others = parse_read_output(lines)
         picked = "现场框选"
         if status in ("EMPTY", "CANCELLED") or n == 0:
@@ -1157,15 +1195,19 @@ def cmd_read(a, rep):
     geoms.sort(key=lambda g: (-_geom_anchor(g)[1], _geom_anchor(g)[0]))
     for k, g in enumerate(geoms, 1):
         g["gid"] = f"G{k}"
-    doc_name = str(com_retry(lambda: doc.FullName) or com_retry(lambda: doc.Name))
     sel = {"app": name, "doc": doc_name, "count": n, "items": items, "geoms": geoms, "others": dict(others)}
+    same_as_cached = cached is not None and _sel_handles(cached) == _sel_handles(sel)
     (work / "selection.json").write_text(json.dumps(sel, ensure_ascii=False, indent=1), encoding="utf-8")
     write_text(work / "selection.tsv", "\n".join(
         "\t".join(esc(v) for v in (r["h"], r["type"], r["layer"], r["text"])) for r in items))
-    for f in ("plan.tsv", "apply.tsv", "agy_chat.json"):
-        (work / f).unlink(missing_ok=True)
+    # 选区换了才清掉旧修改单、撤销记录和连续对话；同一批对象重新读取时保留
+    (work / "plan.tsv").unlink(missing_ok=True)
+    if not same_as_cached:
+        for f in ("apply.tsv", "agy_chat.json"):
+            (work / f).unlink(missing_ok=True)
     geom_info = f"、基础几何 {len(geoms)} 个" if geoms else ""
-    rep.add(f"{picked} {n} 个图元，其中文字 {len(items)} 个{geom_info}（图纸：{Path(sel['doc']).name}，用时 {time.time() - t0:.2f} 秒）。")
+    same_info = "，与上次选区相同" if same_as_cached else ""
+    rep.add(f"{picked} {n} 个图元，其中文字 {len(items)} 个{geom_info}（图纸：{Path(sel['doc']).name}{same_info}，用时 {time.time() - t0:.2f} 秒）。")
     if others:
         rep.add("其他/几何分布：" + "、".join(f"{k} {v}" for k, v in others.most_common()))
     if len(items) > MAX_ITEMS:
@@ -1355,6 +1397,16 @@ def cmd_projects(a, rep):
     return 0
 
 
+def ensure_selection(a, rep):
+    """--auto-read 时先自动读取 CAD 当前选择（见 read_selection），返回 0 表示可继续。"""
+    if getattr(a, "auto_read", False):
+        return read_selection(a, rep, allow_pick=True, auto=True)
+    if not (Path(a.work) / "selection.json").is_file():
+        rep.add("请先读取 CAD 选择。")
+        return 1
+    return 0
+
+
 def load_sel(a):
     work = Path(a.work)
     (work / "plan.tsv").unlink(missing_ok=True)
@@ -1364,6 +1416,8 @@ def load_sel(a):
 def cmd_ledger_check(a, rep):
     if not a.project or not a.function:
         rep.add("请先选台账项目和功能。")
+        return 1
+    if ensure_selection(a, rep):
         return 1
     sel = load_sel(a)
     K, L = load_ledger(a.project)
@@ -1393,6 +1447,8 @@ def cmd_ledger_check(a, rep):
 def cmd_ledger_prefix(a, rep):
     if not a.project:
         rep.add("请先选台账项目。")
+        return 1
+    if ensure_selection(a, rep):
         return 1
     sel = load_sel(a)
     K, L = load_ledger(a.project)
@@ -1837,6 +1893,8 @@ def _build_full_plan_prompt(sel, request, project="", function="", rep=None):
 
 def cmd_plan(a, rep):
     work = Path(a.work)
+    if ensure_selection(a, rep):
+        return 1
     sel = json.loads((work / "selection.json").read_text(encoding="utf-8"))
     (work / "plan.tsv").unlink(missing_ok=True)
     if a.plan_json:
@@ -2441,6 +2499,7 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--app", default="zwcad", choices=["zwcad", "autocad", "auto"])
     ap.add_argument("--pick", action="store_true", help="没有预先选中时，在 CAD 里现场框选")
+    ap.add_argument("--auto-read", action="store_true", help="plan / 台账前自动读取 CAD 当前选择（无预选时沿用上次选区或现场框选）")
     ap.add_argument("--config", default=str(base.CONFIG_PATH))
     ap.add_argument("--engine", default="", choices=["", "api", "antigravity"], help="引擎覆盖：api 或 antigravity")
     ap.add_argument("--agy-model", default="", help="Antigravity 模型名称覆盖")

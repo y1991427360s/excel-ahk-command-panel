@@ -38,12 +38,12 @@ OpenCadAiSelectWindow(*) {
     ui["provider"] := ModernPanelLabelAt(ui, 435, 18, 405, 22, CadAiEngineLabel("cad_select", "api")
         , ModernPanelTextStyle(colors["secondary"], 9, false, "right"))
     ModernPanelTile(ui, 850, 14, 110, 30, "AI 设置", OpenCadAiSettings.Bind(panel.Hwnd), true)
-    ModernPanelLabelAt(ui, leftX, 40, 940, 18, "在 CAD 里选中对象（文字/线/多段线/圆）后点“读取选择”；AI 可出改文字、平移、克隆新增、删除计划，写入前预览并可一键撤销。"
+    ModernPanelLabelAt(ui, leftX, 40, 940, 18, "先在 CAD 里选中对象（文字/线/多段线/圆），写好要求直接点“让 AI 生成修改单”，会自动读取当前选择；写入前预览并可一键撤销。"
         , ModernPanelTextStyle(colors["secondary"], 9))
 
     ; 左列：① 读取 ② 台账 ③ 要求 + AI ④ 说明
-    ModernPanelTile(ui, leftX, 68, leftW, 38, "① 读取 CAD 选择", CadAiSelRead, true, Chr(0xE8B3))
-    ui["selInfo"] := ModernPanelLabelAt(ui, leftX + 2, 112, leftW, 20, "还没有读取。", ModernPanelTextStyle(colors["secondary"], 9))
+    ModernPanelTile(ui, leftX, 68, leftW, 38, "① 读取 CAD 选择（可跳过）", CadAiSelRead, true, Chr(0xE8B3))
+    ui["selInfo"] := ModernPanelLabelAt(ui, leftX + 2, 112, leftW, 20, "生成修改单时自动读取 CAD 当前选择。", ModernPanelTextStyle(colors["secondary"], 9))
     ModernPanelLabelAt(ui, leftX + 2, 140, leftW, 20, "② 台账（可不选；选了 AI 会参考台账）", ModernPanelTextStyle(colors["secondary"], 9, true))
     ui["project"] := panel.AddDropDownList("x" . leftX . " y164 w160", ["读取中……"])
     ui["project"].Choose(1)
@@ -77,7 +77,7 @@ OpenCadAiSelectWindow(*) {
     ModernPanelTile(ui, rightX + 220, 638, 200, 38, "⑤ 写入 CAD", CadAiSelApply, true, Chr(0xE70F))
     ModernPanelTile(ui, rightX + 430, 638, 130, 38, "撤销写入", CadAiSelUndo, true, Chr(0xE7A7))
 
-    ui["status"] := ModernPanelLabelAt(ui, leftX, 690, 940, 18, "在 CAD 里选中文字后点“读取 CAD 选择”。", ModernPanelTextStyle(colors["secondary"], 9))
+    ui["status"] := ModernPanelLabelAt(ui, leftX, 690, 940, 18, "在 CAD 里选中文字，写好修改要求后点“让 AI 生成修改单”。", ModernPanelTextStyle(colors["secondary"], 9))
     panel.OnEvent("Close", (*) => CadAiSelClose())
     panel.Show("w980 h716 Center")
     CadAiSelStartProjects()
@@ -168,24 +168,20 @@ CadAiSelNeedSelection() {
 }
 
 CadAiSelLedgerCheck() {
-    if !CadAiSelNeedSelection()
-        return
     if (CadAiSelProjectId() = "" || CadAiSelFunction() = "") {
         MsgBox("请先在“② 台账”里选项目和要核对的功能（如 稳控A、PMU）。", "按台账核对回路号", "Icon!" . CadAiSelOwnerOpt())
         return
     }
-    if CadAiSelStart("ledger-check", CadAiSelLedgerArgs(), "按台账核对回路号")
+    if CadAiSelStart("ledger-check", CadAiSelLedgerArgs() . " --auto-read", "按台账核对回路号")
         CadAiSelFill([])
 }
 
 CadAiSelLedgerPrefix() {
-    if !CadAiSelNeedSelection()
-        return
     if (CadAiSelProjectId() = "") {
         MsgBox("请先在“② 台账”里选项目。", "按台账加前缀", "Icon!" . CadAiSelOwnerOpt())
         return
     }
-    if CadAiSelStart("ledger-prefix", ' --project "' . CadAiSelProjectId() . '"', "按台账加前缀")
+    if CadAiSelStart("ledger-prefix", ' --project "' . CadAiSelProjectId() . '" --auto-read', "按台账加前缀")
         CadAiSelFill([])
 }
 
@@ -462,7 +458,8 @@ CadAiSelPoll() {
         return
     }
     if ProcessExist(job["pid"]) {
-        hint := job["action"] = "read" ? "（没有预先选中时，请到 CAD 里框选文字并回车）" : ""
+        hint := (job["action"] = "read" || FileExist(CadAiSelWorkDir . "\waiting_pick.flag"))
+            ? "（CAD 里没有选中内容，请到 CAD 里框选文字并回车）" : ""
         CadAiSelSetStatus(job["label"] . "，已用 " . (A_TickCount - job["started"]) // 1000 . " 秒" . hint)
         return
     }
@@ -497,8 +494,9 @@ CadAiSelPoll() {
             try WinActivate("ahk_id " . CadAiSelUi["gui"].Hwnd)
         case "projects":
             CadAiSelLoadProjects()
-            CadAiSelSetStatus(CadAiSelProjects.Length ? "在 CAD 里选中对象后点“读取 CAD 选择”。" : "没有读到台账项目，台账功能不可用（原因见“说明与核对”）。")
+            CadAiSelSetStatus(CadAiSelProjects.Length ? "在 CAD 里选中对象，写好修改要求后点“让 AI 生成修改单”。" : "没有读到台账项目，台账功能不可用（原因见“说明与核对”）。")
         case "plan", "ledger-check", "ledger-prefix":
+            CadAiSelRefreshSelInfo(report)
             path := CadAiSelWorkDir . "\plan.tsv"
             rows := []
             if FileExist(path) {
@@ -544,6 +542,22 @@ CadAiSelPoll() {
     }
 }
 
+; 自动读取后刷新“已读取 N 个”提示：取报告里的读取行，否则按 selection.tsv 计数
+CadAiSelRefreshSelInfo(report) {
+    global CadAiSelWorkDir
+    if RegExMatch(report, "m)^((已选中|现场框选|CAD 当前没有选中内容)[^\r\n]+)", &m) {
+        CadAiSelSetLabel("selInfo", RegExReplace(m[1], "（图纸：.*$|。要换范围.*$", ""))
+        return
+    }
+    path := CadAiSelWorkDir . "\selection.tsv"
+    if FileExist(path) {
+        count := 0
+        for line in StrSplit(FileRead(path, "UTF-8"), "`n", "`r")
+            count += line != ""
+        CadAiSelSetLabel("selInfo", "当前选区：" . count . " 个文字。")
+    }
+}
+
 CadAiSelFill(rows, checked := true) {
     global CadAiSelUi, CadAiSelRows, CadAiSelRowsVer
     CadAiSelRowsVer += 1
@@ -575,10 +589,6 @@ CadAiSelRead() {
 
 CadAiSelPlan() {
     global CadAiSelUi, CadAiSelWorkDir
-    if !FileExist(CadAiSelWorkDir . "\selection.json") {
-        MsgBox("请先读取 CAD 选择。", "AI 改 CAD 选中文字", "Icon!" . CadAiSelOwnerOpt())
-        return
-    }
     request := Trim(CadAiSelUi["request"].Value, " `t`r`n")
     if (request = "") {
         MsgBox("请先写修改要求。", "AI 改 CAD 选中文字", "Icon!" . CadAiSelOwnerOpt())
@@ -586,7 +596,7 @@ CadAiSelPlan() {
     }
     CadAiSelSaveRequest()
     CadAiSelWrite(CadAiSelWorkDir . "\request.txt", request)
-    args := CadAiSelLedgerArgs() . ' --engine "' . CadAiSelConfigEngine() . '"'
+    args := CadAiSelLedgerArgs() . ' --engine "' . CadAiSelConfigEngine() . '" --auto-read'
     if CadAiSelStart("plan", args, "AI 生成修改单中")
         CadAiSelFill([])
 }

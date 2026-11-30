@@ -789,5 +789,74 @@ class TestCadAiSelectLisp(unittest.TestCase):
             self.assertEqual((sel_end["items"][0]["x"], sel_end["items"][0]["y"]), (100.0, 50.0))
 
 
+class TestAutoReadSelection(unittest.TestCase):
+    """生成修改单 / 台账前自动读取 CAD 选择（--auto-read）。"""
+
+    def _run(self, work, results, doc="D:/a.dwg", allow_pick=True):
+        """results：依次返回的 parse_read_output 结果；第一次是预选读取，第二次是现场框选。"""
+        doc_obj = mock.Mock(FullName=doc, Name=doc)
+        app = mock.Mock(ActiveDocument=doc_obj)
+        seq = list(results)
+        rep = mock.Mock()
+        rep.lines = []
+        rep.add.side_effect = lambda *ls: rep.lines.extend(ls)
+        with mock.patch.object(sel_mod, "connect", return_value=("zwcad", app)), \
+             mock.patch.object(sel_mod, "wait_idle", return_value=True), \
+             mock.patch.object(sel_mod, "write_lsp"), \
+             mock.patch.object(sel_mod, "run_lisp_in_cad", return_value=[]), \
+             mock.patch.object(sel_mod, "parse_read_geoms", return_value=[]), \
+             mock.patch.object(sel_mod, "_bring_cad_front") as front, \
+             mock.patch.object(sel_mod, "parse_read_output", side_effect=lambda lines: seq.pop(0)):
+            a = argparse.Namespace(work=str(work), app="zwcad", pick=False)
+            code = sel_mod.read_selection(a, rep, allow_pick=allow_pick, auto=True)
+        return code, rep.lines, front.called, seq
+
+    @staticmethod
+    def _items(*handles):
+        return [{"h": h, "type": "TEXT", "layer": "0", "text": f"T{h}", "x": 0.0, "y": float(i)} for i, h in enumerate(handles)]
+
+    def test_preselection_same_handles_keeps_chat_and_undo(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            code, _, _, _ = self._run(work, [("OK", 2, self._items("A1", "A2"), {})])
+            self.assertEqual(code, 0)
+            for f in ("apply.tsv", "agy_chat.json", "plan.tsv"):
+                (work / f).write_text("x", encoding="utf-8")
+            code, lines, _, _ = self._run(work, [("OK", 2, self._items("A2", "A1"), {})])
+            self.assertEqual(code, 0)
+            self.assertTrue((work / "apply.tsv").exists())
+            self.assertTrue((work / "agy_chat.json").exists())
+            self.assertFalse((work / "plan.tsv").exists())
+            self.assertIn("与上次选区相同", "".join(lines))
+            # 换了选区：撤销记录和对话都清掉
+            code, _, _, _ = self._run(work, [("OK", 1, self._items("B1"), {})])
+            self.assertFalse((work / "apply.tsv").exists())
+            self.assertFalse((work / "agy_chat.json").exists())
+
+    def test_no_preselection_reuses_cached_same_doc_else_picks(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            self._run(work, [("OK", 2, self._items("A1", "A2"), {})])
+            code, lines, picked, left = self._run(work, [("EMPTY", 0, [], {}), ("OK", 1, self._items("Z"), {})])
+            self.assertEqual(code, 0)
+            self.assertFalse(picked)
+            self.assertEqual(len(left), 1)  # 没有走现场框选
+            self.assertIn("沿用上次读取的选区", "".join(lines))
+            # 换了图纸：不沿用，改为到 CAD 现场框选
+            code, lines, picked, left = self._run(work, [("EMPTY", 0, [], {}), ("OK", 1, self._items("Z"), {})], doc="D:/b.dwg")
+            self.assertEqual(code, 0)
+            self.assertTrue(picked)
+            self.assertEqual(left, [])
+            self.assertFalse((work / "waiting_pick.flag").exists())
+            sel = json.loads((work / "selection.json").read_text(encoding="utf-8"))
+            self.assertEqual(sel["doc"], "D:/b.dwg")
+
+    def test_plan_without_selection_and_without_auto_read_reports(self):
+        with tempfile.TemporaryDirectory() as td:
+            a = argparse.Namespace(work=td, auto_read=False)
+            rep = mock.Mock()
+            self.assertEqual(sel_mod.ensure_selection(a, rep), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
