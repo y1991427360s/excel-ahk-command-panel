@@ -22,6 +22,7 @@ r"""AI 执行 CAD 指令（自动化面板）：自然语言 → AI 输出白名
 """
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -232,6 +233,7 @@ SYSTEM_PROMPT = """你是 CAD（中望 CAD / AutoCAD）操作指令解析助手�
     "text_prefix": [],
     "text_suffix": [],
     "text_wildcard": [],
+    "text_not_contains": [],
     "height": null
   },
   "action": "SELECT | RUN_COMMAND | SET_COLOR | SET_HEIGHT | SET_WIDTH | SET_LAYER | ALIGN | ARRANGE | MOVE | REPLACE_TEXT | LINE_EDIT | DELETE | NONE",
@@ -303,6 +305,8 @@ SYSTEM_PROMPT = """你是 CAD（中望 CAD / AutoCAD）操作指令解析助手�
    - text_wildcard：CAD 通配符，任一匹配即可；* 任意多字符、? 任意一个字符、# 一个数字、@ 一个字母、[123] 其中一个字符、[~123] 除这些之外的一个字符，其余字符按字面量匹配。例如“最后一位是数字”写 ["*#"]，“共 4 位且以 A 开头”写 ["A???"]。
    - text_regex：仅在上面写不出时才用，只支持 ^ $ . .* .+ \\d [..] [^..] 与顶层 a|b，不支持分组和量词。
    - 前缀、后缀、通配符、正则之间是“满足任一即可”，与 text_contains、颜色、图层等其他条件是“同时满足”。
+   - 排除条件（否定）：text_not_contains 为字符串数组，文字包含其中任一项就排除，例如“不选含 N 的文字 / 不要带 N 的 / 除了 N 以外”写 ["N"]；text_not_wildcard 为 CAD 通配符数组，匹配任一项就排除，例如“不要以 N 结尾的”写 ["*N"]、“排除正好是 N 的”写 ["N"]。排除条件与其他条件同时生效，遇到“不选/不要/排除/除了/不含”这类否定说法时必须使用它们，不要返回 NONE。
+   - 电力图纸里“ABC 的文字 / A、B、C 相 / ABC 三相”一般指含 A 或 B 或 C 任一相别的文字（如 2UT-A441、1UIIB-C421、A640I-B），不是字面连续的“ABC”：写 text_wildcard ["*A*", "*B*", "*C*"]，不要写 text_contains "ABC"；只有用户明确说“包含 ABC 这串字”时才用 text_contains。“不选 N 的 / 不要 N 相”写 text_not_contains ["N"]。
 10. 不要编造不存在的字段或动作。
 """
 
@@ -570,6 +574,21 @@ def _split_top_alternation(rx):
     return parts
 
 
+def build_exclude_patterns(flt):
+    """把排除条件（不包含 / 不匹配通配符）编译成大写 wcmatch 模式列表，命中任一即排除。"""
+    pats = []
+    for p in flt.get("text_not_contains") or []:
+        pats.append(_collapse_stars("*" + escape_wcmatch_all(p) + "*"))
+    for p in flt.get("text_not_wildcard") or []:
+        pats.append(wildcard_to_wcmatch(p))
+    out = []
+    for p in pats:
+        up = p.upper()
+        if up not in out:
+            out.append(up)
+    return out
+
+
 def build_text_patterns(flt):
     """把前缀/后缀/通配符/简单正则统一编译成大写 wcmatch 模式列表（满足任一即可）。"""
     pats = []
@@ -610,7 +629,9 @@ def _validate_step(raw_step, allow_none=False):
     text_suffix = _str_list(raw_filter.get("text_suffix"), "text_suffix")
     text_wildcard = _str_list(raw_filter.get("text_wildcard"), "text_wildcard")
     text_regex = _str_list(raw_filter.get("text_regex"), "text_regex")
-    for w in text_wildcard:
+    text_not_contains = _str_list(raw_filter.get("text_not_contains"), "text_not_contains")
+    text_not_wildcard = _str_list(raw_filter.get("text_not_wildcard"), "text_not_wildcard")
+    for w in text_wildcard + text_not_wildcard:
         wildcard_to_wcmatch(w)  # 提前校验，格式不对直接报错
     for rx in text_regex:
         regex_to_wcmatch(rx)
@@ -660,9 +681,11 @@ def _validate_step(raw_step, allow_none=False):
         "text_suffix": text_suffix,
         "text_wildcard": text_wildcard,
         "text_regex": text_regex,
+        "text_not_contains": text_not_contains,
+        "text_not_wildcard": text_not_wildcard,
         "height": height_filter,
     }
-    if (text_prefix or text_suffix or text_wildcard or text_regex) and not flt["types"]:
+    if (text_prefix or text_suffix or text_wildcard or text_regex or text_not_contains or text_not_wildcard) and not flt["types"]:
         flt["types"] = ["TEXT", "MTEXT"]
 
     raw_params = raw_step.get("params") or {}
@@ -827,6 +850,8 @@ def has_filter_conditions(flt):
         or flt.get("text_suffix")
         or flt.get("text_wildcard")
         or flt.get("text_regex")
+        or flt.get("text_not_contains")
+        or flt.get("text_not_wildcard")
         or flt.get("height") is not None
     )
 
@@ -863,6 +888,13 @@ def _format_filter_text(flt):
         pat_conds.append("正则" + "/".join(f"“{x}”" for x in flt["text_regex"]))
     if pat_conds:
         conds.append("文字" + " 或 ".join(pat_conds) + f"（wcmatch：{'，'.join(build_text_patterns(flt))}）")
+    ex_conds = []
+    if flt.get("text_not_contains"):
+        ex_conds.append("包含" + "/".join(f"“{x}”" for x in flt["text_not_contains"]))
+    if flt.get("text_not_wildcard"):
+        ex_conds.append("匹配通配符" + "/".join(f"“{x}”" for x in flt["text_not_wildcard"]))
+    if ex_conds:
+        conds.append("排除文字" + " 或 ".join(ex_conds) + "的对象")
     if flt.get("height") is not None:
         h = flt["height"]
         conds.append(f"字高={h[0]}~{h[1]}" if isinstance(h, list) else f"字高={h}")
@@ -990,6 +1022,7 @@ def _build_filter_args(flt):
     wild_layers = [escape_wcmatch_keep_wildcards(x.upper()) for x in flt["layers"] if "*" in x or "?" in x]
     text_contains = flt["text_contains"].upper()
     text_patterns = build_text_patterns(flt)
+    exclude_patterns = build_exclude_patterns(flt)
     height_flt = flt["height"]
     if isinstance(height_flt, list):
         h_min, h_max = float(height_flt[0]), float(height_flt[1])
@@ -1005,7 +1038,7 @@ def _build_filter_args(flt):
     if flt["layers"] and all(not (set(x) & DXF_WILDCARD_CHARS) for x in flt["layers"]):
         dxf_filter_parts.append(f'(cons 8 {lisp_str(",".join(flt["layers"]))})')
     ssget_x_expr = f'(ssget "_X" (list {" ".join(dxf_filter_parts)}))'
-    return types_upper, colors, exact_layers, wild_layers, text_contains, text_patterns, h_min, h_max, ssget_x_expr
+    return types_upper, colors, exact_layers, wild_layers, text_contains, text_patterns, exclude_patterns, h_min, h_max, ssget_x_expr
 
 
 def _build_action_body(action, params, count_only=False, wrap_undo=True):
@@ -1294,7 +1327,7 @@ def _lisp_common_helpers(out_file):
     )
     _res
   )
-  (defun _aicmd:filter (_src _lcols _want-types _want-colors _want-exact-layers _want-wild-layers _want-sub _want-pats _hmin _hmax
+  (defun _aicmd:filter (_src _lcols _want-types _want-colors _want-exact-layers _want-wild-layers _want-sub _want-pats _want-xpats _hmin _hmax
                         / _scanned _matched _i _e _ed _ok _tp _layu _lm _rc _ec _cm _hh _pt _pm)
     (setq _scanned (if _src (sslength _src) 0) _matched nil _i 0)
     (while (< _i _scanned)
@@ -1348,6 +1381,15 @@ def _lisp_common_helpers(out_file):
               (setq _ok nil)
             )
           )
+          (if (and _ok _want-xpats)
+            (if (member _tp '("TEXT" "MTEXT"))
+              (progn
+                (setq _pt (_aicmd:match-text _ed))
+                (foreach _wp _want-xpats (if (and _ok (wcmatch _pt _wp)) (setq _ok nil)))
+              )
+              (setq _ok nil)
+            )
+          )
           (if (and _ok (> _hmin 0.0))
             (if (member _tp '("TEXT" "MTEXT"))
               (progn
@@ -1388,7 +1430,7 @@ def build_exec_lisp(plan, eff_scope, out_file, count_only=False):
     """根据白名单校验后的单步 plan（或 step）生成 CAD 进程内原生执行 LISP，含局部 *error* 与 UndoMark 兜底。
     当 count_only=True 时只做过滤计数、不修改任何图元，返回 COUNT|<matched>|<scanned>|<matched>。
     """
-    types_upper, colors, exact_layers, wild_layers, text_contains, text_patterns, h_min, h_max, ssget_x_expr = _build_filter_args(plan["filter"])
+    types_upper, colors, exact_layers, wild_layers, text_contains, text_patterns, exclude_patterns, h_min, h_max, ssget_x_expr = _build_filter_args(plan["filter"])
     action_body = _build_action_body(plan["action"], plan["params"], count_only=count_only, wrap_undo=True)
     source_ss_code = (
         '(setq _src (if *aicmd:ss* *aicmd:ss* (ssget "_I")))'
@@ -1418,7 +1460,7 @@ def build_exec_lisp(plan, eff_scope, out_file, count_only=False):
     (setq _lcols (_aicmd:lay-colors))
     {source_ss_code}
     (setq _scanned (if _src (sslength _src) 0))
-    (setq _matched (_aicmd:filter _src _lcols {lisp_list_str(types_upper)} {lisp_list_int(colors)} {lisp_list_str(exact_layers)} {lisp_list_str(wild_layers)} {lisp_str(text_contains)} {lisp_list_str(text_patterns)} {lisp_num(h_min)} {lisp_num(h_max)}))
+    (setq _matched (_aicmd:filter _src _lcols {lisp_list_str(types_upper)} {lisp_list_int(colors)} {lisp_list_str(exact_layers)} {lisp_list_str(wild_layers)} {lisp_str(text_contains)} {lisp_list_str(text_patterns)} {lisp_list_str(exclude_patterns)} {lisp_num(h_min)} {lisp_num(h_max)}))
     (setq _done 0 _skip 0 _msg "")
     (if (null _matched)
       (setq _msg "EMPTY|0|0")
@@ -1439,7 +1481,7 @@ def build_multi_exec_lisp(steps, eff_scope, out_file):
     """为纯属性/几何修改类多步指令生成单次 LISP：全过程包在单个 UndoMark 与局部 *error* 内，一次 U 全部恢复。"""
     step_blocks = []
     for idx, step in enumerate(steps, 1):
-        types_upper, colors, exact_layers, wild_layers, text_contains, text_patterns, h_min, h_max, ssget_x_expr = _build_filter_args(step["filter"])
+        types_upper, colors, exact_layers, wild_layers, text_contains, text_patterns, exclude_patterns, h_min, h_max, ssget_x_expr = _build_filter_args(step["filter"])
         source_ss_code = (
             '(setq _src (if *aicmd:ss* *aicmd:ss* (ssget "_I")))'
             if eff_scope == "selection"
@@ -1450,7 +1492,7 @@ def build_multi_exec_lisp(steps, eff_scope, out_file):
       (progn
         {source_ss_code}
         (setq _scanned (if _src (sslength _src) 0))
-        (setq _matched (_aicmd:filter _src _lcols {lisp_list_str(types_upper)} {lisp_list_int(colors)} {lisp_list_str(exact_layers)} {lisp_list_str(wild_layers)} {lisp_str(text_contains)} {lisp_list_str(text_patterns)} {lisp_num(h_min)} {lisp_num(h_max)}))
+        (setq _matched (_aicmd:filter _src _lcols {lisp_list_str(types_upper)} {lisp_list_int(colors)} {lisp_list_str(exact_layers)} {lisp_list_str(wild_layers)} {lisp_str(text_contains)} {lisp_list_str(text_patterns)} {lisp_list_str(exclude_patterns)} {lisp_num(h_min)} {lisp_num(h_max)}))
         (setq _done 0 _skip 0 _msg "")
         (if (null _matched)
           (setq _results (cons (strcat "STEP|{idx}|EMPTY|0|0|" (itoa _scanned) "|0") _results))
@@ -1737,6 +1779,7 @@ def _plan_core(a, rep):
             last_err = ""
             for attempt in (1, 2):
                 ai_text = base.ask_ai(prompt, settings, SYSTEM_PROMPT)
+                _AI_RAW_LOG.append(f"第 {attempt} 次 AI 原始返回（{provider_desc}）：\n{ai_text}")
                 try:
                     raw_plan = base.extract_json(ai_text)
                     plan = validate_and_normalize_plan(raw_plan, forced_scope=a.scope, instruction=instruction, has_selection=has_sel)
@@ -2121,6 +2164,42 @@ def cmd_run(a, rep):
     return _exec_core(a, rep, app=app, doc=doc, from_run=True)
 
 
+_AI_RAW_LOG = []
+RUN_LOG_MAX_BYTES = 2 * 1024 * 1024
+
+
+def run_log_path():
+    root = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    return Path(root) / "AutoHotkeyPanel" / "cad-ai-command.log"
+
+
+def append_run_log(a, code, rep, t_start=0.0):
+    """每次运行追加一条持久日志（指令原文、AI 原始返回、解析结果、执行结果），超过 2MB 轮换为 .old。"""
+    try:
+        log = run_log_path()
+        log.parent.mkdir(parents=True, exist_ok=True)
+        if log.exists() and log.stat().st_size > RUN_LOG_MAX_BYTES:
+            old = log.with_suffix(".log.old")
+            if old.exists():
+                old.unlink()
+            log.rename(old)
+        work = Path(a.work)
+        parts = [f"===== {time.strftime('%Y-%m-%d %H:%M:%S')} | {a.action} | 退出码 {code} ====="]
+        req = work / "request.txt"
+        if req.exists():
+            parts.append("指令原文：" + req.read_text(encoding="utf-8-sig").strip())
+        parts.extend(_AI_RAW_LOG)
+        if a.action in ("plan", "run"):
+            preview = work / "plan_preview.txt"
+            if preview.exists() and preview.stat().st_mtime >= t_start - 1:
+                parts.append("解析结果：\n" + read_text_auto(preview).strip())
+        parts.append("结果：\n" + "\n".join(rep.lines))
+        with open(log, "a", encoding="utf-8-sig") as f:
+            f.write("\n".join(parts) + "\n\n")
+    except Exception:
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser(description="AI 执行 CAD 指令（自动化面板）")
     ap.add_argument("action", choices=["plan", "exec", "run"])
@@ -2134,6 +2213,7 @@ def main():
     ap.add_argument("--library", default=str(cmd_lib.default_library_path()), help="指令库 JSON 路径")
     ap.add_argument("--no-library", action="store_true", help="不查指令库，强制调用 AI 重新解析")
     a = ap.parse_args()
+    t_start = time.time()
     Path(a.work).mkdir(parents=True, exist_ok=True)
     rep = sel_mod.Report(Path(a.work) / "report.txt")
     try:
@@ -2142,6 +2222,7 @@ def main():
         rep.add(f"出错：{err}")
         code = 2
     rep.save()
+    append_run_log(a, code, rep, t_start)
     write_text(Path(a.work) / "status.txt", str(code))
     print("\n".join(rep.lines))
     sys.exit(code)

@@ -714,6 +714,45 @@ class TestGeneratedLispExecution(unittest.TestCase):
             env.run(mod.build_exec_lisp(plan, "selection", "C:/tmp/out.txt"))
             self.assertEqual(env.highlighted, expected, flt)
 
+    def test_text_exclude_filter_in_real_lisp(self):
+        # 用户原话：筛选青色的，ABC 的文字，不选 N 的文字
+        entities = [
+            {"id": "E1", "dxf": [(-1, "E1"), (0, "TEXT"), (8, "0"), (62, 4), (1, "ABC-1")]},
+            {"id": "E2", "dxf": [(-1, "E2"), (0, "TEXT"), (8, "0"), (62, 4), (1, "ABC-N2")]},
+            {"id": "E3", "dxf": [(-1, "E3"), (0, "MTEXT"), (8, "0"), (62, 4), (1, "{\\C4;abc\\Pn}")]},
+            {"id": "E4", "dxf": [(-1, "E4"), (0, "TEXT"), (8, "0"), (62, 7), (1, "ABC")]},
+            {"id": "E5", "dxf": [(-1, "E5"), (0, "TEXT"), (8, "0"), (62, 4), (1, "XYZ")]},
+            {"id": "E6", "dxf": [(-1, "E6"), (0, "TEXT"), (8, "0"), (62, 4), (1, "ABC*")]},
+        ]
+        cases = [
+            ({"colors": [4], "text_contains": "ABC", "text_not_contains": ["N"]}, ["E1", "E6"]),
+            ({"text_not_contains": ["n", "XYZ"]}, ["E1", "E4", "E6"]),
+            ({"text_not_wildcard": ["*#"]}, ["E3", "E4", "E5", "E6"]),
+            ({"text_contains": "ABC", "text_not_contains": ["*"]}, ["E1", "E2", "E3", "E4"]),
+        ]
+        for flt, expected in cases:
+            env = MiniCadEnv(entities, layers=[("0", 7)])
+            plan = mod.validate_and_normalize_plan({"action": "SELECT", "scope": "selection", "filter": flt})
+            env.run(mod.build_exec_lisp(plan, "selection", "C:/tmp/out.txt"))
+            self.assertEqual(env.highlighted, expected, flt)
+        plan = mod.validate_and_normalize_plan({"action": "SELECT", "scope": "selection",
+                                                "filter": {"text_not_contains": ["N"]}})
+        self.assertEqual(plan["filter"]["types"], ["TEXT", "MTEXT"])
+        self.assertIn("排除文字包含“N”", mod.format_plan_text(plan))
+
+    def test_abc_phase_without_n_on_user_sample(self):
+        texts = ("N600、A640I-B、B640I-B、C640I-B、6-36U1D:2、6-36U4D:1、6-36U2D:8、2UT-A441、2UT-N441、"
+                 "1UIIA-A421、1UIIA-N421、2UBY-C421、2UBY-N421、2SVG-B421、5UIIB-A421、5UIIB-N421").split("、")
+        entities = [{"id": f"E{i}", "dxf": [(-1, f"E{i}"), (0, "TEXT"), (8, "0"), (62, 4), (1, t)]}
+                    for i, t in enumerate(texts)]
+        env = MiniCadEnv(entities, layers=[("0", 7)])
+        plan = mod.validate_and_normalize_plan({"action": "SELECT", "scope": "selection", "filter": {
+            "colors": [4], "text_wildcard": ["*A*", "*B*", "*C*"], "text_not_contains": ["N"]}})
+        env.run(mod.build_exec_lisp(plan, "selection", "C:/tmp/out.txt"))
+        got = [texts[int(e[1:])] for e in env.highlighted]
+        self.assertEqual(got, ["A640I-B", "B640I-B", "C640I-B", "2UT-A441", "1UIIA-A421",
+                               "2UBY-C421", "2SVG-B421", "5UIIB-A421"])
+
     def test_simple_regex_conversion_and_rejection(self):
         self.assertEqual(mod.regex_to_wcmatch(r".*[123]$"), ["*[123]"])
         self.assertEqual(mod.regex_to_wcmatch(r"^1ZK"), ["1ZK*"])
