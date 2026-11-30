@@ -789,6 +789,36 @@ class TestCadAiSelectLisp(unittest.TestCase):
             self.assertEqual((sel_end["items"][0]["x"], sel_end["items"][0]["y"]), (100.0, 50.0))
 
 
+class TestReplacementAndThinking(unittest.TestCase):
+    def test_group_followed_by_digit_is_rewritten(self):
+        self.assertEqual(sel_mod.to_py_repl(r"\18", 3), r"\g<1>8")
+        self.assertEqual(sel_mod.to_py_repl(r"\18", 18), r"\18")
+        self.assertEqual(sel_mod.to_py_repl("$18", 1), r"\g<1>8")
+        self.assertEqual(sel_mod.to_py_repl(r"a\\18", 1), r"a\\18")
+        sel = {"items": [{"id": 1, "h": "A", "type": "TEXT", "layer": "0", "text": "3-36I1D:4", "x": 0, "y": 0}]}
+        changes, problems, _ = sel_mod.expand(sel, {"rules": [{"regex": r"^(\d+-36I\d+D:)4$", "replace": r"\18"}]})
+        self.assertEqual(problems, [])
+        self.assertEqual(changes[0]["new"] if isinstance(changes[0], dict) else changes[0][-1], "3-36I1D:8")
+
+    def test_thinking_disabled_and_fallback_when_rejected(self):
+        base = sel_mod.base
+        settings = {"provider": "anthropic", "model": "m", "base_url": "https://x", "api_key": "k", "thinking": "disabled"}
+        sent = []
+
+        def fake_post(url, headers, payload, secret):
+            sent.append(dict(payload))
+            if "thinking" in payload and len(sent) == 1:
+                raise RuntimeError('接口返回 HTTP 400（x）：unknown field "thinking"')
+            return {"content": [{"type": "text", "text": "{}"}], "usage": {"output_tokens": 5}}
+
+        with mock.patch.object(base, "post_json", side_effect=fake_post):
+            text, meta = base.ask_ai_ex("p", settings, "s")
+        self.assertEqual(text, "{}")
+        self.assertEqual(sent[0]["thinking"], {"type": "disabled"})
+        self.assertNotIn("thinking", sent[1])
+        self.assertIn("输出 5 词元", base.describe_usage(meta))
+
+
 class TestAutoReadSelection(unittest.TestCase):
     """生成修改单 / 台账前自动读取 CAD 选择（--auto-read）。"""
 

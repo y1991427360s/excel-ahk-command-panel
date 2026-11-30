@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import tempfile
 import urllib.error
 import urllib.parse
@@ -439,32 +440,91 @@ def post_json(url, headers, payload, secret):
         raise RuntimeError(f"接口返回的不是 JSON，请检查请求地址（{url}）：{hide(body)[:200]}") from None
 
 
-def ask_anthropic(prompt, settings, system):
-    def send(max_tokens):
+def _thinking_rejected(err):
+    """接口不认识 thinking 参数时（HTTP 400 且报错提到 thinking），去掉该参数重发。"""
+    text = str(err)
+    return "HTTP 400" in text and "thinking" in text.lower()
+
+
+def _usage_meta(usage, elapsed):
+    usage = usage or {}
+    details = usage.get("output_tokens_details") or usage.get("completion_tokens_details") or {}
+    return {
+        "elapsed": round(elapsed, 2),
+        "output_tokens": usage.get("output_tokens", usage.get("completion_tokens")),
+        "thinking_tokens": details.get("thinking_tokens", details.get("reasoning_tokens")),
+    }
+
+
+def describe_usage(meta):
+    """给报告用的一行：思考了多少、输出多少（接口没返回就不写）。"""
+    if not meta or meta.get("output_tokens") is None:
+        return ""
+    think = meta.get("thinking_tokens")
+    think_txt = "已关闭思考" if meta.get("thinking_off") and not think else (f"思考 {think} 词元" if think else "未思考")
+    return f"（{think_txt}，输出 {meta['output_tokens']} 词元）"
+
+
+def ask_anthropic_ex(prompt, settings, system):
+    """返回 (文字, 用量信息)。settings["thinking"] == "disabled" 时请求关闭模型思考（DeepSeek 等支持），
+    接口不认识该参数则自动去掉重发。"""
+    want_off = settings.get("thinking") == "disabled"
+
+    def send(max_tokens, thinking_off):
+        payload = {"model": settings["model"], "max_tokens": max_tokens, "system": system,
+                   "messages": [{"role": "user", "content": prompt}]}
+        if thinking_off:
+            payload["thinking"] = {"type": "disabled"}
         return post_json(anthropic_endpoint(settings["base_url"]),
                          {"x-api-key": settings["api_key"], "anthropic-version": "2023-06-01"},
-                         {"model": settings["model"], "max_tokens": max_tokens, "system": system,
-                          "messages": [{"role": "user", "content": prompt}]},
-                         settings["api_key"])
+                         payload, settings["api_key"])
 
-    try:
-        result = send(ANTHROPIC_MAX_TOKENS)
-    except RuntimeError as err:
-        if "HTTP 400" not in str(err) or "max_tokens" not in str(err):
-            raise
-        result = send(ANTHROPIC_MIN_TOKENS)
+    t0 = time.time()
+    max_tokens, thinking_off = ANTHROPIC_MAX_TOKENS, want_off
+    for _ in range(3):
+        try:
+            result = send(max_tokens, thinking_off)
+            break
+        except RuntimeError as err:
+            if thinking_off and _thinking_rejected(err):
+                thinking_off = False
+            elif max_tokens != ANTHROPIC_MIN_TOKENS and "HTTP 400" in str(err) and "max_tokens" in str(err):
+                max_tokens = ANTHROPIC_MIN_TOKENS
+            else:
+                raise
     if result.get("stop_reason") == "max_tokens":
         # ValueError 由 plan_with_ai 重问一次
         raise ValueError("AI 输出超过长度上限，规则不完整。")
-    return "".join(block.get("text", "") for block in result.get("content", []) if block.get("type") == "text")
+    text = "".join(block.get("text", "") for block in result.get("content", []) if block.get("type") == "text")
+    meta = _usage_meta(result.get("usage"), time.time() - t0)
+    meta["thinking_off"] = thinking_off
+    return text, meta
 
 
-def ask_openai(prompt, settings, system):
-    result = post_json(openai_endpoint(settings["base_url"]),
-                       {"Authorization": "Bearer " + settings["api_key"]},
-                       {"model": settings["model"],
-                        "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]},
-                       settings["api_key"])
+def ask_anthropic(prompt, settings, system):
+    return ask_anthropic_ex(prompt, settings, system)[0]
+
+
+def ask_openai_ex(prompt, settings, system):
+    """返回 (文字, 用量信息)；关闭思考的处理同 ask_anthropic_ex。"""
+    thinking_off = settings.get("thinking") == "disabled"
+
+    def send(off):
+        payload = {"model": settings["model"],
+                   "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+        if off:
+            payload["thinking"] = {"type": "disabled"}
+        return post_json(openai_endpoint(settings["base_url"]),
+                         {"Authorization": "Bearer " + settings["api_key"]}, payload, settings["api_key"])
+
+    t0 = time.time()
+    try:
+        result = send(thinking_off)
+    except RuntimeError as err:
+        if not (thinking_off and _thinking_rejected(err)):
+            raise
+        thinking_off = False
+        result = send(False)
     choices = result.get("choices") or []
     if not choices:
         raise RuntimeError(f"接口没有返回 choices：{json.dumps(result, ensure_ascii=False)[:300]}")
@@ -473,7 +533,13 @@ def ask_openai(prompt, settings, system):
     content = choices[0].get("message", {}).get("content") or ""
     if isinstance(content, list):
         content = "".join(part.get("text", "") for part in content)
-    return content
+    meta = _usage_meta(result.get("usage"), time.time() - t0)
+    meta["thinking_off"] = thinking_off
+    return content, meta
+
+
+def ask_openai(prompt, settings, system):
+    return ask_openai_ex(prompt, settings, system)[0]
 
 
 def read_image(path):
@@ -558,8 +624,9 @@ def ask_ai_ex(prompt, settings, system=SYSTEM_PROMPT, channel="text", reset=Fals
         raise RuntimeError("还没有填写 API Key，请打开“AI 设置”。")
     if not settings["model"]:
         raise RuntimeError("还没有填写模型名称，请打开“AI 设置”。")
-    txt = ask_anthropic(prompt, settings, system) if provider == "anthropic" else ask_openai(prompt, settings, system)
-    return txt, {}
+    if provider == "anthropic":
+        return ask_anthropic_ex(prompt, settings, system)
+    return ask_openai_ex(prompt, settings, system)
 
 
 def ask_ai(prompt, settings, system=SYSTEM_PROMPT, channel="text", reset=False):

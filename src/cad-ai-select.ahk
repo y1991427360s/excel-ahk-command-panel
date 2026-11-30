@@ -14,6 +14,8 @@ global CadAiSelWorkDir := A_Temp . "\cad-ai-select"
 global CadAiSelRequestPath := EnvGet("LOCALAPPDATA") . "\AutoHotkeyPanel\cad-ai-select-request.txt"
 global CadAiSelLedgerPath := EnvGet("LOCALAPPDATA") . "\AutoHotkeyPanel\cad-ai-select-ledger.txt"
 global CadAiSelProjects := []
+; “快速模式”：关闭 AI 思考（DeepSeek 约 1 秒出结果，但含糊要求容易理解错），默认不勾
+global CadAiSelFastPath := EnvGet("LOCALAPPDATA") . "\AutoHotkeyPanel\cad-ai-select-fast.txt"
 
 OpenCadAiSelectWindow(*) {
     global CadAiSelUi, CadAiSelRows, CadAiSelRequestPath
@@ -54,7 +56,11 @@ OpenCadAiSelectWindow(*) {
     half := (leftW - 10) // 2
     ModernPanelTile(ui, leftX, 202, half, 36, "按台账核对回路号", CadAiSelLedgerCheck, true, Chr(0xE73E))
     ModernPanelTile(ui, leftX + half + 10, 202, half, 36, "按台账加前缀", CadAiSelLedgerPrefix, true, Chr(0xE710))
-    CadAiSelBox(ui, "request", leftX, 248, leftW, 110, "③ 修改要求（一句话说清改什么、怎么改）", false, true)
+    CadAiSelBox(ui, "request", leftX, 248, leftW, 110, "③ 修改要求（一句话说清）", false, true)
+    ui["fast"] := panel.AddCheckbox("x" . (leftX + 214) . " y248 w146 h20", "快速模式（不思考）")
+    if FileExist(CadAiSelFastPath)
+        try ui["fast"].Value := (Trim(FileRead(CadAiSelFastPath, "UTF-8")) = "1") ? 1 : 0
+    ui["fast"].OnEvent("Click", (*) => CadAiSelSaveFast())
     if FileExist(CadAiSelRequestPath)
         try ui["request"].Value := FileRead(CadAiSelRequestPath, "UTF-8")
     ModernPanelTile(ui, leftX, 398, 196, 38, "让 AI 生成修改单", CadAiSelPlan, true, Chr(0xE945))
@@ -363,6 +369,13 @@ CadAiSelProjPoll() {
         CadAiSelUi["report"].Value := FileRead(job["dir"] . "\report.txt", "UTF-8")
 }
 
+CadAiSelSaveFast() {
+    global CadAiSelUi, CadAiSelFastPath
+    if !IsObject(CadAiSelUi)
+        return
+    try CadAiSelWrite(CadAiSelFastPath, CadAiSelUi["fast"].Value ? "1" : "0")
+}
+
 CadAiSelClose() {
     global CadAiSelUi, CadAiSelRows
     hwnd := IsObject(CadAiSelUi) ? CadAiSelUi["gui"].Hwnd : 0
@@ -597,6 +610,7 @@ CadAiSelPlan() {
     CadAiSelSaveRequest()
     CadAiSelWrite(CadAiSelWorkDir . "\request.txt", request)
     args := CadAiSelLedgerArgs() . ' --engine "' . CadAiSelConfigEngine() . '" --auto-read'
+        . (CadAiSelUi["fast"].Value ? " --fast" : "")
     if CadAiSelStart("plan", args, "AI 生成修改单中")
         CadAiSelFill([])
 }

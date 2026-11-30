@@ -1516,8 +1516,25 @@ def build_prompt(sel, request):
     return "\n".join(lines)
 
 
-def to_py_repl(s):
-    return re.sub(r"\$(\d)", r"\\\1", s)   # AI 偶尔写 $1
+def to_py_repl(s, groups=None):
+    """AI 偶尔写 $1；分组后紧跟数字（如 \\18 本意是分组 1 加“8”）时改写成 \\g<1>8，避免被当成第 18 组。"""
+    s = re.sub(r"\$(\d)", r"\\\1", s)
+    if groups is None:
+        return s
+
+    def fix(m):
+        if m.group(1):          # 转义的反斜杠原样保留
+            return m.group(0)
+        digits = m.group(2)
+        if int(digits) <= groups:
+            return m.group(0)
+        for cut in range(len(digits) - 1, 0, -1):
+            head = int(digits[:cut])
+            if 1 <= head <= groups:
+                return f"\\g<{head}>{digits[cut:]}"
+        return m.group(0)
+
+    return re.sub(r"(\\\\)|\\(\d+)", fix, s)
 
 
 def expand(sel, plan):
@@ -1529,7 +1546,7 @@ def expand(sel, plan):
         try:
             rx = re.compile(rule["regex"])
             only = re.compile(rule["only"]) if rule.get("only") else None
-            repl = to_py_repl(str(rule.get("replace", "")))
+            repl = to_py_repl(str(rule.get("replace", "")), rx.groups)
         except (KeyError, re.error) as err:
             problems.append(f"第 {k} 条规则写错了：{err}（{rule}）")
             continue
@@ -1908,6 +1925,10 @@ def cmd_plan(a, rep):
         settings = base.load_settings(a.config, engine_section="cad_select", engine_override=a.engine)
         if getattr(a, "agy_model", "") and settings["provider"] == "antigravity":
             settings["model"] = a.agy_model
+        # 默认保留模型思考：2026-11-30 实测 DeepSeek 关闭思考后 1 秒出结果，但含糊要求 3 次错 2 次；
+        # 开着思考 3 次全对，耗时 2.5~26 秒（偶尔想很久，budget_tokens 对它无效）。--fast 才关闭。
+        if getattr(a, "fast", False):
+            settings["thinking"] = "disabled"
         rep.add(f"AI：{base.describe_settings(settings)}")
 
         is_agy = settings["provider"] == "antigravity"
@@ -2007,7 +2028,8 @@ def cmd_plan(a, rep):
                 }, ensure_ascii=False),
                 encoding="utf-8",
             )
-        rep.add(f"用时 {time.time() - t0:.1f} 秒" + ("（校验不过，已带着错误重问一次）" if attempt == 2 else "") + "。")
+        rep.add(f"用时 {time.time() - t0:.1f} 秒" + base.describe_usage(meta)
+                + ("（校验不过，已带着错误重问一次）" if attempt == 2 else "") + "。")
         (work / "plan-raw.json").write_text(json.dumps(plan, ensure_ascii=False, indent=1) if plan else raw, encoding="utf-8")
     if problems:
         rep.add("", "❌ 修改单没通过校验，没有生成预览：", *problems)
@@ -2499,6 +2521,7 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--app", default="zwcad", choices=["zwcad", "autocad", "auto"])
     ap.add_argument("--pick", action="store_true", help="没有预先选中时，在 CAD 里现场框选")
+    ap.add_argument("--fast", action="store_true", help="关闭模型思考：快，但含糊要求容易理解错")
     ap.add_argument("--auto-read", action="store_true", help="plan / 台账前自动读取 CAD 当前选择（无预选时沿用上次选区或现场框选）")
     ap.add_argument("--config", default=str(base.CONFIG_PATH))
     ap.add_argument("--engine", default="", choices=["", "api", "antigravity"], help="引擎覆盖：api 或 antigravity")
