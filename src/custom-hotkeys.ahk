@@ -69,7 +69,12 @@ CustomHotkeyCommands() {
         ["dwg.cablePanel", "打开图纸", "电缆定义总览", CablePanelOpen],
         ["dwg.reloadZw", "打开图纸", "重载中望 CAD 插件", ReloadZwcadAaLsp],
         ["dwg.reloadAcad", "打开图纸", "重载 AutoCAD 插件", ReloadAutocadAaLsp],
-        ["cadai.window", "CAD 文字", "打开 AI 改文字窗口", OpenCadAiTextWindow],
+        ["cadai.window", "CAD 文字", "AI 批量生成文字", OpenCadAiTextWindow],
+        ["cadai.select", "CAD 文字", "AI 改选中文字", OpenCadAiSelectWindow],
+        ["cadai.command", "CAD 文字", "AI 执行 CAD 指令", OpenCadAiCommandWindow],
+        ["cadai.tableRead", "CAD 文字", "读取 CAD 表格", CadTableReadCad],
+        ["cadai.tableReceive", "CAD 文字", "写入 Excel/WPS", CadTableReceive],
+        ["cadai.tableSend", "CAD 文字", "表格选区→CAD", CadTableSend],
         ["cadai.qw2", "CAD 文字", "提取文字及坐标 QW2", RunZwcadCommand.Bind("QW2", "提取文字")],
         ["cadai.qw2p", "CAD 文字", "写回文字 QW2P", RunZwcadCommand.Bind("QW2P", "写入文字")],
         ["cadai.cableSortCsv", "CAD 文字", "打开 CSV 重新整理", CableSortOpenCsv],
@@ -86,7 +91,8 @@ CustomHotkeyCommands() {
         ["files.excelPdf", "文件处理", "Excel 转 PDF", ConvertSelectedExcelFilesToPdf],
         ["files.pptPdf", "文件处理", "PPT 转 PDF", ConvertSelectedPowerPointFilesToPdf],
         ["files.imagesPdf", "文件处理", "图片合并为 PDF", MergeSelectedImagesToPdf],
-        ["files.latest", "文件处理", "找出最新版本", FindLatestFileVersions]
+        ["files.latest", "文件处理", "找出最新版本", FindLatestFileVersions],
+        ["files.pdfCad", "文件处理", "PDF 转 CAD 图纸", ConvertSelectedPdfFilesToCad]
     ]
     commands := []
     for item in list

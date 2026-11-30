@@ -107,6 +107,8 @@ ModernPanelCreate(title, options := "+AlwaysOnTop -MinimizeBox -MaximizeBox", ke
                 stale.Push(hwnd)
         ; 旧面板窗口一并销毁：不同面板（如自动化面板与另一个面板）同一时间只显示一个
         for hwnd in stale {
+            ModernPanelAnimateStop(registry[hwnd])
+            ModernPanelScrollCancel(registry[hwnd])
             ModernPanelReleaseCanvas(registry[hwnd])
             try registry[hwnd]["gui"].Destroy()
             registry.Delete(hwnd)
@@ -129,6 +131,10 @@ ModernPanelCreate(title, options := "+AlwaysOnTop -MinimizeBox -MaximizeBox", ke
         OnMessage(0x0205, ModernPanelOnRightUp)     ; WM_RBUTTONUP
         OnMessage(0x020A, ModernPanelOnMouseWheel)  ; WM_MOUSEWHEEL
         OnMessage(0x0020, ModernPanelOnSetCursor)   ; WM_SETCURSOR
+        OnMessage(0x0215, ModernPanelOnScrollCaptureLost) ; WM_CAPTURECHANGED
+        OnMessage(0x001F, ModernPanelOnScrollCaptureLost) ; WM_CANCELMODE
+        OnMessage(0x0018, ModernPanelOnScrollShow) ; WM_SHOWWINDOW
+        OnMessage(0x0002, ModernPanelOnScrollCaptureLost) ; WM_DESTROY
         hooked := true
     }
 
@@ -141,8 +147,11 @@ ModernPanelCreate(title, options := "+AlwaysOnTop -MinimizeBox -MaximizeBox", ke
 ; 隐藏全部非常驻面板（执行按钮功能前调用）。
 ModernPanelHideAll() {
     for hwnd, ui in ModernPanelRegistry()
-        if !(ui.Has("keep") && ui["keep"])
+        if !(ui.Has("keep") && ui["keep"]) {
+            ModernPanelAnimateStop(ui)
+            ModernPanelScrollCancel(ui)
             try ui["gui"].Hide()
+        }
 }
 
 ; Win11 圆角窗口。玻璃主题：浅色毛玻璃底，客户区整体并入玻璃；浅色主题：标题栏与窗口同色。
@@ -267,6 +276,7 @@ ModernPanelNote(ui, text, lines := 2) {
 }
 
 ModernPanelShowPage(ui, page) {
+    ModernPanelScrollCancel(ui)
     ui["current"] := page
     ui["hover"] := ""
     ModernPanelInvalidate(ui)
@@ -362,11 +372,19 @@ ModernPanelRender(ui, width, height) {
         for name, region in ui["scrolls"] {
             if (region["page"] != ui["current"] || region["max"] <= 0)
                 continue
-            viewH := region["bottom"] - region["top"]
-            barH := Max(28, viewH * viewH / (viewH + region["max"]))
-            barY := region["top"] + (viewH - barH) * region["offset"] / region["max"]
-            bar := ModernPanelRoundPath((region["right"] + 5) * scale, barY * scale, 4 * scale, barH * scale, 2 * scale)
-            ModernPanelFillPath(graphics, bar, 0x40000000 | 0x6B7280)
+            geometry := ModernPanelScrollGeometry(region)
+            if !IsObject(geometry)
+                continue
+            active := ui.Has("scrollDrag") && IsObject(ui["scrollDrag"]) && ModernPanelSame(ui["scrollDrag"]["region"], region)
+            hovered := ui.Has("scrollHover") && ModernPanelSame(ui["scrollHover"], region)
+            barW := active ? 7 : hovered ? 6 : 4
+            if (active || hovered) {
+                track := ModernPanelRoundPath((geometry["center"] - 3) * scale, geometry["top"] * scale, 6 * scale, geometry["height"] * scale, 3 * scale)
+                ModernPanelFillPath(graphics, track, 0x126B7280)
+                DllCall("gdiplus\GdipDeletePath", "Ptr", track)
+            }
+            bar := ModernPanelRoundPath((geometry["center"] - barW / 2) * scale, geometry["thumbTop"] * scale, barW * scale, geometry["thumbH"] * scale, barW / 2 * scale)
+            ModernPanelFillPath(graphics, bar, (active ? 0xB0000000 : hovered ? 0x80000000 : 0x40000000) | 0x6B7280)
             DllCall("gdiplus\GdipDeletePath", "Ptr", bar)
         }
     }
@@ -423,6 +441,89 @@ ModernPanelScrollRegion(ui, element) {
     return ""
 }
 
+; 绘制与交互共用逻辑坐标；视觉细条外围保留 14px 命中轨道。
+ModernPanelScrollGeometry(region) {
+    height := region["bottom"] - region["top"]
+    if (region["max"] <= 0 || height <= 0)
+        return ""
+    thumbH := Min(height, Max(28, height * height / (height + region["max"])))
+    travel := height - thumbH, center := region["right"] + 7
+    return Map("center", center, "left", center - 7, "right", center + 7
+        , "top", region["top"], "bottom", region["bottom"], "height", height
+        , "thumbH", thumbH, "travel", travel
+        , "thumbTop", region["top"] + travel * Min(region["max"], Max(0, region["offset"])) / region["max"])
+}
+ModernPanelScrollHitTest(ui, point) {
+    if ui.Has("scrolls")
+        for name, region in ui["scrolls"] {
+            if region["page"] != ui["current"]
+                continue
+            geometry := ModernPanelScrollGeometry(region)
+            if (IsObject(geometry) && point[1] >= geometry["left"] && point[1] <= geometry["right"]
+                && point[2] >= geometry["top"] && point[2] <= geometry["bottom"])
+                return region
+        }
+    return ""
+}
+ModernPanelScrollSetHover(ui, region) {
+    old := ui.Has("scrollHover") ? ui["scrollHover"] : ""
+    if ModernPanelSame(old, region)
+        return
+    ui["scrollHover"] := region
+    ModernPanelInvalidate(ui)
+    ModernPanelHoverWatchUpdate()
+}
+ModernPanelScrollDragTo(ui, y) {
+    if !(ui.Has("scrollDrag") && IsObject(ui["scrollDrag"]))
+        return false
+    drag := ui["scrollDrag"], region := drag["region"]
+    geometry := ModernPanelScrollGeometry(region)
+    if (drag["page"] != ui["current"] || !IsObject(geometry)) {
+        ModernPanelScrollCancel(ui)
+        return false
+    }
+    offset := geometry["travel"] > 0 ? (y - drag["grab"] - geometry["top"]) / geometry["travel"] * region["max"] : 0
+    ModernPanelScrollBy(ui, region, offset - region["offset"])
+    return true
+}
+ModernPanelScrollCancel(ui, release := true) {
+    hadDrag := ui.Has("scrollDrag") && IsObject(ui["scrollDrag"])
+    hadHover := ui.Has("scrollHover") && IsObject(ui["scrollHover"])
+    ui["scrollDrag"] := "", ui["scrollHover"] := ""
+    if hadDrag {
+        ui["pressed"] := ""
+        hwnd := 0
+        try hwnd := ui["gui"].Hwnd
+        if (release && hwnd && DllCall("GetCapture", "Ptr") = hwnd)
+            DllCall("ReleaseCapture")
+    }
+    if (hadDrag || hadHover)
+        ModernPanelInvalidate(ui)
+    ModernPanelHoverWatchUpdate()
+}
+ModernPanelOnScrollCaptureLost(wParam, lParam, msg, hwnd) {
+    registry := ModernPanelRegistry()
+    if registry.Has(hwnd)
+        ModernPanelScrollCancel(registry[hwnd], msg != 0x0215)
+}
+ModernPanelOnScrollShow(wParam, lParam, msg, hwnd) {
+    registry := ModernPanelRegistry()
+    if (!wParam && registry.Has(hwnd)) {
+        ModernPanelAnimateStop(registry[hwnd])
+        ModernPanelScrollCancel(registry[hwnd])
+    }
+}
+ModernPanelHoverWatchUpdate() {
+    active := false
+    for hwnd, ui in ModernPanelRegistry()
+        if (IsObject(ui["hover"]) || (ui.Has("scrollHover") && IsObject(ui["scrollHover"]))
+            || (ui.Has("scrollDrag") && IsObject(ui["scrollDrag"]))) {
+            active := true
+            break
+        }
+    SetTimer(ModernPanelCheckHover, active ? 80 : 0)
+}
+
 ModernPanelScrollBy(ui, region, delta) {
     newOffset := Min(region["max"], Max(0, region["offset"] + delta))
     if (newOffset = region["offset"])
@@ -448,6 +549,13 @@ ModernPanelAnimate(ui) {
         return
     ui["animTimer"] := ModernPanelAnimateStep.Bind(ui)
     SetTimer(ui["animTimer"], 15)
+}
+
+ModernPanelAnimateStop(ui) {
+    if (IsObject(ui) && ui.Has("animTimer") && IsObject(ui["animTimer"])) {
+        SetTimer(ui["animTimer"], 0)
+        ui["animTimer"] := ""
+    }
 }
 
 ModernPanelAnimateStep(ui) {
@@ -894,6 +1002,14 @@ ModernPanelOnMouseMove(wParam, lParam, msg, hwnd) {
         return
     ui := registry[hwnd]
     point := ModernPanelMousePoint(lParam)
+    if (ui.Has("scrollDrag") && IsObject(ui["scrollDrag"])) {
+        if !(wParam & 1) {
+            ModernPanelScrollCancel(ui)
+            return
+        }
+        ModernPanelScrollDragTo(ui, point[2])
+        return
+    }
     drag := ui.Has("drag") ? ui["drag"] : ""
     pressed := ui["pressed"]
     if (!IsObject(drag) && (wParam & 1) && IsObject(pressed) && pressed.Has("dragGroup") && ui.Has("downPoint")) {
@@ -924,6 +1040,12 @@ ModernPanelOnMouseMove(wParam, lParam, msg, hwnd) {
         ModernPanelInvalidate(ui)
         return
     }
+    scrollbar := ModernPanelScrollHitTest(ui, point)
+    ModernPanelScrollSetHover(ui, scrollbar)
+    if IsObject(scrollbar) {
+        ModernPanelSetHover(ui, "")
+        return
+    }
     ModernPanelSetHover(ui, ModernPanelHitTest(ui, lParam))
 }
 
@@ -933,21 +1055,46 @@ ModernPanelSetHover(ui, element) {
     ui["hover"] := element
     ModernPanelInvalidate(ui)
     ; 鼠标直接移出窗口时收不到 WM_MOUSEMOVE，用短定时器兜底清除悬停。
-    SetTimer(ModernPanelCheckHover, IsObject(element) ? 80 : 0)
+    ModernPanelHoverWatchUpdate()
 }
 
 ModernPanelCheckHover() {
     windowHwnd := 0
     try MouseGetPos(, , &windowHwnd)
-    for hwnd, ui in ModernPanelRegistry()
+    for hwnd, ui in ModernPanelRegistry() {
+        if (ui.Has("scrollDrag") && IsObject(ui["scrollDrag"])) {
+            if (!DllCall("IsWindowVisible", "Ptr", hwnd) || ui["scrollDrag"]["page"] != ui["current"]
+                || DllCall("GetCapture", "Ptr") != hwnd)
+                ModernPanelScrollCancel(ui)
+        }
+        if (ui.Has("scrollHover") && IsObject(ui["scrollHover"]) && windowHwnd != hwnd
+            && !(ui.Has("scrollDrag") && IsObject(ui["scrollDrag"])))
+            ModernPanelScrollSetHover(ui, "")
         if (IsObject(ui["hover"]) && windowHwnd != hwnd)
             ModernPanelSetHover(ui, "")
+    }
+    ModernPanelHoverWatchUpdate()
 }
 
 ModernPanelOnMouseDown(wParam, lParam, msg, hwnd) {
     registry := ModernPanelRegistry()
     if !registry.Has(hwnd)
         return
+    ui := registry[hwnd], point := ModernPanelMousePoint(lParam)
+    region := ModernPanelScrollHitTest(ui, point)
+    if (IsObject(region) && !IsObject(ModernPanelDragged(ui))) {
+        geometry := ModernPanelScrollGeometry(region)
+        grab := point[2] >= geometry["thumbTop"] && point[2] <= geometry["thumbTop"] + geometry["thumbH"]
+            ? point[2] - geometry["thumbTop"] : geometry["thumbH"] / 2
+        ui["pressed"] := "", ui["hover"] := ""
+        ui["scrollDrag"] := Map("region", region, "page", ui["current"], "grab", grab)
+        ui["scrollHover"] := region
+        DllCall("SetCapture", "Ptr", hwnd)
+        ModernPanelScrollDragTo(ui, point[2])
+        ModernPanelInvalidate(ui)
+        ModernPanelHoverWatchUpdate()
+        return 0
+    }
     registry[hwnd]["pressed"] := ModernPanelHitTest(registry[hwnd], lParam)
     registry[hwnd]["downPoint"] := ModernPanelMousePoint(lParam)
 }
@@ -958,6 +1105,12 @@ ModernPanelOnMouseUp(wParam, lParam, msg, hwnd) {
     if !registry.Has(hwnd)
         return
     ui := registry[hwnd]
+    if (ui.Has("scrollDrag") && IsObject(ui["scrollDrag"])) {
+        ModernPanelScrollDragTo(ui, ModernPanelMousePoint(lParam)[2])
+        ModernPanelScrollCancel(ui)
+        lastElement := "", lastTick := 0
+        return 0
+    }
     ; 拖动结束：不算单击
     if (ui.Has("drag") && IsObject(ui["drag"])) {
         element := ui["drag"]["element"]
@@ -1010,6 +1163,13 @@ ModernPanelIsInteractive(element) {
 
 ModernPanelOnSetCursor(wParam, lParam, msg, hwnd) {
     registry := ModernPanelRegistry()
+    if (registry.Has(hwnd) && (lParam & 0xFFFF) = 1) {
+        ui := registry[hwnd]
+        if ((ui.Has("scrollHover") && IsObject(ui["scrollHover"])) || (ui.Has("scrollDrag") && IsObject(ui["scrollDrag"]))) {
+            DllCall("SetCursor", "Ptr", DllCall("LoadCursor", "Ptr", 0, "Ptr", 32512, "Ptr"))
+            return 1
+        }
+    }
     if (registry.Has(hwnd) && (lParam & 0xFFFF) = 1 && IsObject(registry[hwnd]["hover"])) { ; HTCLIENT
         DllCall("SetCursor", "Ptr", DllCall("LoadCursor", "Ptr", 0, "Ptr", 32649, "Ptr")) ; IDC_HAND
         return 1
@@ -1038,9 +1198,29 @@ ModernPanelBusyShow(title, detail := "", icon := "", tone := "blue") {
     cardElement["draw"] := ModernPanelBusyDraw.Bind(ui, icon != "" ? icon : Chr(0xE768))
     ModernPanelLabelAt(ui, 86, 26, 210, 24, title, ModernPanelTextStyle(colors["text"], 11, true))
     ui["busyTime"] := ModernPanelLabelAt(ui, 296, 26, 74, 24, "0:00", ModernPanelTextStyle(colors["secondary"], 9, false, "right"))
-    ModernPanelLabelAt(ui, 86, 52, 284, 20, detail, ModernPanelTextStyle(colors["secondary"], 9))
+    ui["busyDetail"] := ModernPanelLabelAt(ui, 86, 52, 284, 20, detail, ModernPanelTextStyle(colors["secondary"], 9))
 
     ; 显示在鼠标所在屏幕的中上方，不抢当前窗口焦点
+    pos := ModernPanelPopupPosition(w)
+    ui["gui"].Show("NA x" . pos[1] . " y" . pos[2] . " w" . w . " h" . h)
+
+    ui["busyTimer"] := ModernPanelBusyTick.Bind(ui)
+    SetTimer(ui["busyTimer"], 30)
+    return ui
+}
+
+; 更新进度卡片的说明文字（如“第 2/5 个：xxx.docx”）并立即重画。
+; 用于在脚本线程里同步调用 Office COM 的转换：调用期间定时器不跑，只能在文件之间刷新。
+ModernPanelBusyUpdate(ui, detail) {
+    if (!IsObject(ui) || !ui.Has("busyDetail") || !ui.Has("busyTimer") || ui["busyTimer"] = "")
+        return
+    ui["busyDetail"]["text"] := detail
+    ModernPanelBusyTick(ui)
+    try DllCall("UpdateWindow", "Ptr", ui["gui"].Hwnd)
+}
+
+; 鼠标所在屏幕水平居中、高度 22% 处的左上角坐标（屏幕坐标），等待卡片和结果卡片共用，前后位置一致。
+ModernPanelPopupPosition(w) {
     scale := A_ScreenDPI / 96
     CoordMode("Mouse", "Screen")
     MouseGetPos(&mx, &my)
@@ -1050,13 +1230,7 @@ ModernPanelBusyShow(title, detail := "", icon := "", tone := "blue") {
     DllCall("GetMonitorInfo", "Ptr", monitor, "Ptr", info)
     left := NumGet(info, 20, "Int"), top := NumGet(info, 24, "Int")
     right := NumGet(info, 28, "Int"), bottom := NumGet(info, 32, "Int")
-    x := left + (right - left - Round(w * scale)) // 2
-    y := top + Round((bottom - top) * 0.22)
-    ui["gui"].Show("NA x" . x . " y" . y . " w" . w . " h" . h)
-
-    ui["busyTimer"] := ModernPanelBusyTick.Bind(ui)
-    SetTimer(ui["busyTimer"], 30)
-    return ui
+    return [left + (right - left - Round(w * scale)) // 2, top + Round((bottom - top) * 0.22)]
 }
 
 ModernPanelBusyTick(ui) {
@@ -1112,4 +1286,192 @@ ModernPanelBusyClose(ui) {
     ModernPanelReleaseCanvas(ui)
     ModernPanelRegistry().Delete(hwnd)
     try ui["gui"].Destroy()
+}
+
+; ---------- 处理结果卡片（柔彩卡片风格） ----------
+; 替代转换完成后的系统 MsgBox / 右下角通知：与进度卡片同一位置弹出，顶部淡彩标题卡（白色圆形徽章 + 状态图标），
+; 下面每个文件一张白色小卡片（成功绿色文档图标、跳过橙色、失败红色，名称加粗、说明灰字可换行），底部“打开所在文件夹”和“确定”。
+; entries：Map("name", 名称, "detail", 说明, "state", "ok" / "skip" / "fail") 的数组；status：success / partial / fail。
+; reveal：成功时“打开所在文件夹”要定位的文件或文件夹，空则不显示该按钮。全部成功时 10 秒后自动关闭（鼠标停在卡片上时暂停）。
+; 按 Enter / Esc 或点“确定”关闭；不阻塞调用方。
+ModernPanelResultShow(title, headline, entries, status := "success", reveal := "") {
+    static tones := Map("success", ["ECF8F0", "22A55B", 0xE73E], "partial", ["FEF3EA", "EE8A2F", 0xE7BA]
+        , "fail", ["FDEFF4", "E0558C", 0xE783])
+    static states := Map("ok", ["22A55B", 0xE8A5], "skip", ["EE8A2F", 0xE7BA], "fail", ["D32F2F", 0xE783])
+    colors := ModernPanelColors()
+    tone := tones.Has(status) ? tones[status] : tones["success"]
+    w := 460, pad := 14
+    ui := ModernPanelCreate(title, "-Caption +ToolWindow +AlwaysOnTop", true)
+    try DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", ui["gui"].Hwnd, "UInt", 34, "UInt*", ModernPanelColorRef(colors["tileBorder"]), "UInt", 4)
+    ui["result"] := true
+    ui["headline"] := headline, ui["status"] := status
+
+    ; 标题卡：与进度卡片相同的淡彩底 + 白色徽章，从“正在处理”无缝换成“已完成”
+    head := ModernPanelStyle(tone[1], colors["text"])
+    head["radius"] := 14, head["shadow"] := 1
+    headElement := ModernPanelAddElement(ui, pad, 12, w - pad * 2, 78, "", head)
+    headElement["draw"] := ModernPanelResultBadge.Bind(Chr(tone[3]), tone[2])
+    ModernPanelLabelAt(ui, 86, 22, w - 86 - 28, 26, headline, ModernPanelTextStyle(colors["text"], 11.5, true))
+    ModernPanelLabelAt(ui, 86, 50, w - 86 - 28, 20, title, ModernPanelTextStyle(colors["secondary"], 9))
+
+    ; 文件卡片
+    y := 104
+    textW := w - pad * 2 - 48 - 14
+    shown := 0
+    for entry in entries {
+        if (shown >= 6)
+            break
+        shown += 1
+        state := states.Has(entry["state"]) ? states[entry["state"]] : states["ok"]
+        detail := entry.Has("detail") ? entry["detail"] : ""
+        lines := detail = "" ? 0 : Min(4, ModernPanelTextLines(detail, textW, 9))
+        cardH := 20 + 22 + lines * 18
+        card := ModernPanelStyle("FFFFFF", colors["text"])
+        card["radius"] := 12, card["shadow"] := 1
+        ModernPanelAddElement(ui, pad, y, w - pad * 2, cardH, "", card)
+        iconStyle := ModernPanelStyle("", state[1])
+        iconStyle["icon"] := Chr(state[2]), iconStyle["iconColor"] := state[1], iconStyle["padding"] := 0
+        ModernPanelLabelAt(ui, pad + 16, y + 10, 22, 22, "", iconStyle)
+        ModernPanelLabelAt(ui, pad + 48, y + 10, textW, 22, entry["name"], ModernPanelTextStyle(colors["text"], 10, true))
+        if lines {
+            detailStyle := ModernPanelTextStyle(colors["secondary"], 9, false, "left", true)
+            detailStyle["lineLimit"] := true
+            ModernPanelLabelAt(ui, pad + 48, y + 33, textW, lines * 18 + 2, detail, detailStyle)
+        }
+        y += cardH + 10
+    }
+    if (entries.Length > shown) {
+        ModernPanelLabelAt(ui, pad + 6, y - 2, w - pad * 2, 20, "另有 " . (entries.Length - shown) . " 项未列出"
+            , ModernPanelTextStyle(colors["secondary"], 9))
+        y += 22
+    }
+
+    ; 底部按钮：主按钮“确定”（淡蓝底蓝字），次要按钮“打开所在文件夹”（白底灰描边）
+    y += 4
+    okStyle := ModernPanelStyle("EAF2FE", "1D4ED8", true)
+    okStyle["radius"] := 12
+    okHover := okStyle.Clone(), okHover["fill"] := "DCE9FD"
+    ModernPanelAddElement(ui, w - pad - 96, y, 96, 36, "确定", okStyle, okHover, ModernPanelResultClose.Bind(ui))
+    if (reveal != "") {
+        openStyle := ModernPanelDecorate(ModernPanelStyle("FFFFFF", colors["text"]), colors["tileBorder"], Chr(0xE838), colors["icon"])
+        openStyle["radius"] := 12
+        openHover := ModernPanelDecorate(ModernPanelStyle("F5F7FA", colors["text"]), colors["tileBorder"], Chr(0xE838), colors["iconHover"])
+        openHover["radius"] := 12
+        ModernPanelAddElement(ui, w - pad - 96 - 12 - 176, y, 176, 36, "打开所在文件夹", openStyle, openHover
+            , () => (ModernPanelResultClose(ui), ModernPanelRevealPath(reveal)))
+    }
+    ui["resultHint"] := ModernPanelLabelAt(ui, pad + 4, y, 160, 36, "", ModernPanelTextStyle(colors["secondary"], 8.5))
+    h := y + 36 + 16
+
+    ui["gui"].OnEvent("Escape", (*) => ModernPanelResultClose(ui))
+    ui["gui"].OnEvent("Close", (*) => ModernPanelResultClose(ui))
+    ModernPanelResultKeys()
+    pos := ModernPanelPopupPosition(w)
+    ui["gui"].Show("x" . pos[1] . " y" . pos[2] . " w" . w . " h" . h)
+    if (status = "success") {
+        ui["resultDeadline"] := A_TickCount + 10000
+        ui["resultTimer"] := ModernPanelResultTick.Bind(ui)
+        SetTimer(ui["resultTimer"], 200)
+        ModernPanelResultTick(ui)
+    }
+    return ui
+}
+
+; 标题卡左侧：白色圆形徽章 + 主色状态图标（坐标与进度卡片的徽章一致）。
+ModernPanelResultBadge(icon, mainColor, graphics, scale) {
+    badge := ModernPanelRoundPath(30 * scale, 29 * scale, 42 * scale, 42 * scale, 21 * scale)
+    ModernPanelFillPath(graphics, badge, 0xFFFFFFFF)
+    DllCall("gdiplus\GdipDeletePath", "Ptr", badge)
+    iconBrush := 0, iconFormat := 0
+    DllCall("gdiplus\GdipCreateStringFormat", "Int", 0x1000, "Int", 0, "Ptr*", &iconFormat)
+    DllCall("gdiplus\GdipSetStringFormatAlign", "Ptr", iconFormat, "Int", 1)
+    DllCall("gdiplus\GdipSetStringFormatLineAlign", "Ptr", iconFormat, "Int", 1)
+    DllCall("gdiplus\GdipCreateSolidFill", "UInt", ModernPanelArgb(mainColor), "Ptr*", &iconBrush)
+    layout := Buffer(16)
+    NumPut("Float", 30 * scale, "Float", 29 * scale, "Float", 42 * scale, "Float", 42 * scale, layout)
+    DllCall("gdiplus\GdipDrawString", "Ptr", graphics, "WStr", icon, "Int", -1
+        , "Ptr", ModernPanelFont(15, true, "Segoe MDL2 Assets"), "Ptr", layout, "Ptr", iconFormat, "Ptr", iconBrush)
+    DllCall("gdiplus\GdipDeleteBrush", "Ptr", iconBrush)
+    DllCall("gdiplus\GdipDeleteStringFormat", "Ptr", iconFormat)
+}
+
+; 粗估文字在 width 逻辑像素内要占几行（中文按 1 个字宽、其他字符按 0.55 个字宽），用来定卡片高度。
+ModernPanelTextLines(text, width, size) {
+    em := size * 96 / 72
+    lines := 0
+    for part in StrSplit(text, "`n", "`r") {
+        units := 0
+        loop parse part
+            units += Ord(A_LoopField) >= 0x2E80 ? 1 : 0.55
+        lines += Max(1, Ceil(units * em / Max(width, 1)))
+    }
+    return lines
+}
+
+; 全部成功时自动关闭的倒计时：鼠标停在卡片上就重新计时。
+ModernPanelResultTick(ui) {
+    if !ui.Has("resultTimer") || ui["resultTimer"] = ""
+        return
+    hovering := false
+    try {
+        MouseGetPos(, , &win)
+        hovering := win = ui["gui"].Hwnd
+    }
+    if hovering
+        ui["resultDeadline"] := A_TickCount + 10000
+    left := Ceil((ui["resultDeadline"] - A_TickCount) / 1000)
+    if (left <= 0)
+        return ModernPanelResultClose(ui)
+    text := hovering ? "" : left . " 秒后自动关闭"
+    if (ui["resultHint"]["text"] != text) {
+        ui["resultHint"]["text"] := text
+        ModernPanelInvalidate(ui)
+    }
+}
+
+ModernPanelResultClose(ui, *) {
+    if (!IsObject(ui) || !ui.Has("result") || !ui["result"])
+        return
+    ui["result"] := false
+    if (ui.Has("resultTimer") && ui["resultTimer"] != "") {
+        SetTimer(ui["resultTimer"], 0)
+        ui["resultTimer"] := ""
+    }
+    hwnd := ui["gui"].Hwnd
+    ModernPanelReleaseCanvas(ui)
+    ModernPanelRegistry().Delete(hwnd)
+    try ui["gui"].Destroy()
+}
+
+; 结果卡片在前台时 Enter 关闭（Esc 由窗口的 Escape 事件处理）。只注册一次。
+ModernPanelResultKeys() {
+    static done := false
+    if done
+        return
+    done := true
+    HotIf(ModernPanelResultActive)
+    Hotkey("Enter", ModernPanelResultEnter)
+    Hotkey("NumpadEnter", ModernPanelResultEnter)
+    HotIf()
+}
+
+ModernPanelResultActive(*) {
+    hwnd := WinExist("A")
+    registry := ModernPanelRegistry()
+    return hwnd && registry.Has(hwnd) && registry[hwnd].Has("result") && registry[hwnd]["result"]
+}
+
+ModernPanelResultEnter(*) {
+    hwnd := WinExist("A")
+    registry := ModernPanelRegistry()
+    if registry.Has(hwnd)
+        ModernPanelResultClose(registry[hwnd])
+}
+
+; 在资源管理器里打开路径：文件则选中它，文件夹则直接打开。
+ModernPanelRevealPath(path) {
+    if DirExist(path)
+        Run('explorer.exe "' . path . '"')
+    else if FileExist(path)
+        Run('explorer.exe /select,"' . path . '"')
 }

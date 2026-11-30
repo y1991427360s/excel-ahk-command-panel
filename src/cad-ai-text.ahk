@@ -21,15 +21,18 @@ OpenCadAiTextWindow(*) {
     }
     colors := ModernPanelColors()
     ; WS_CLIPCHILDREN：画布重绘时不盖掉输入框
-    ui := ModernPanelCreate("AI 改 CAD 文字", "-MaximizeBox +0x2000000", true)
+    ui := ModernPanelCreate("AI 批量生成文字", "-MaximizeBox +0x2000000", true)
     panel := ui["gui"]
     panel.SetFont("s10", "Microsoft YaHei UI")
     CadAiUi := ui
     CadAiEdits := Map()
 
     leftX := 20, rightX := 460, columnW := 420
-    ModernPanelLabelAt(ui, leftX, 14, 600, 26, "AI 改 CAD 文字", ModernPanelTextStyle(colors["text"], 13, true))
-    ui["provider"] := ModernPanelLabelAt(ui, 460, 18, 310, 22, CadAiProviderText()
+    ModernPanelLabelAt(ui, leftX, 14, 170, 26, "AI 批量生成文字", ModernPanelTextStyle(colors["text"], 13, true))
+    ui["engine"] := panel.AddDropDownList("x200 y14 w185", ["原有 API（DeepSeek等）", "Antigravity (常驻)"])
+    ui["engine"].Choose(CadAiTextConfigEngine() = "antigravity" ? 2 : 1)
+    ui["engine"].OnEvent("Change", (*) => CadAiTextEngineChanged())
+    ui["provider"] := ModernPanelLabelAt(ui, 395, 18, 375, 22, CadAiEngineLabel("cad_text", "api")
         , ModernPanelTextStyle(colors["secondary"], 9, false, "right"))
     ModernPanelTile(ui, 780, 14, 100, 30, "AI 设置", OpenCadAiSettings, true)
     ModernPanelLabelAt(ui, leftX, 40, 860, 18, "AI 只出替换规则，所有文字由程序展开并校验，不会漏行或抄错坐标。"
@@ -46,13 +49,15 @@ OpenCadAiTextWindow(*) {
         try CadAiEdits["request"].Value := FileRead(CadAiRequestPath, "UTF-8")
 
     ui["status"] := ModernPanelLabelAt(ui, leftX, 570, 860, 18, "", ModernPanelTextStyle(colors["secondary"], 9))
-    tileW := (860 - 20) // 3
-    ModernPanelTile(ui, leftX, 594, tileW, 38, "让 AI 处理", CadAiRun, true, Chr(0xE945))
-    ModernPanelTile(ui, leftX + tileW + 10, 594, tileW, 38, "复制结果", CadAiCopyResult, true, Chr(0xE8C8))
-    ModernPanelTile(ui, leftX + (tileW + 10) * 2, 594, tileW, 38, "写入中望 CAD（QW2P）", CadAiWriteBack, true, Chr(0xE70F))
+    ModernPanelTile(ui, leftX, 594, 240, 38, "让 AI 处理", CadAiRun, true, Chr(0xE945))
+    ModernPanelTile(ui, leftX + 250, 594, 110, 38, "停止", CadAiStop, true, Chr(0xE71A))
+    ModernPanelTile(ui, leftX + 370, 594, 210, 38, "复制结果", CadAiCopyResult, true, Chr(0xE8C8))
+    ModernPanelTile(ui, leftX + 590, 594, 270, 38, "写入中望 CAD（QW2P）", CadAiWriteBack, true, Chr(0xE70F))
 
     panel.OnEvent("Close", (*) => CadAiClose())
     panel.Show("w900 h648 Center")
+    if (CadAiTextConfigEngine() = "antigravity")
+        CadAiWarmAgy("text", false)
 }
 
 ; 一个带标题的输入框：浅灰描边卡片里嵌无边框 Edit
@@ -65,7 +70,7 @@ CadAiField(ui, key, x, y, w, h, title, canCapture, readOnly := false, wrap := fa
     ModernPanelLabelAt(ui, x, y + 30, w, h, "", ModernPanelDecorate(ModernPanelStyle(colors["tile"], colors["text"]), colors["tileBorder"]))
     options := "x" . (x + 8) . " y" . (y + 37) . " w" . (w - 16) . " h" . (h - 14) . " -E0x200 VScroll" . (wrap ? " +Wrap" : " -Wrap HScroll")
     if readOnly
-        options .= " ReadOnly"
+        options .= " ReadOnly Background" . colors["tile"]
     CadAiEdits[key] := ui["gui"].AddEdit(options)
 }
 
@@ -85,14 +90,43 @@ CadAiDestroyWindow(ui) {
     }
 }
 
+CadAiStop(silent := false, *) {
+    global CadAiJob
+    if !IsObject(CadAiJob) {
+        if !silent
+            CadAiSetStatus("当前没有正在处理的任务。")
+        return
+    }
+    pid := CadAiJob["pid"]
+    kind := CadAiJob.Has("kind") ? CadAiJob["kind"] : ""
+    SetTimer(CadAiPoll, 0)
+    CadAiJob := ""
+    if ProcessExist(pid) {
+        try RunWait('taskkill /F /T /PID ' . pid, , "Hide")
+        if ProcessExist(pid)
+            try ProcessClose(pid)
+    }
+    if (CadAiTextConfigEngine() = "antigravity" && kind != "image")
+        CadAiWarmAgy(kind = "test" ? "test" : "text", true, false)
+    if !silent
+        CadAiSetStatus("已停止当前任务。")
+}
+
 CadAiClose() {
     global CadAiUi, CadAiEdits
+    hwnd := IsObject(CadAiUi) ? CadAiUi["gui"].Hwnd : 0
+    CadAiStop(true)
     CadAiStopCapture()
     CadAiSaveRequest()
-    CadAiSettingsClose()
+    CadAiSettingsCloseIfOwned(hwnd)
     CadAiDestroyWindow(CadAiUi)
     CadAiUi := ""
     CadAiEdits := Map()
+}
+
+CadAiOwnerOpt() {
+    global CadAiUi
+    return IsObject(CadAiUi) ? " Owner" . CadAiUi["gui"].Hwnd : ""
 }
 
 CadAiSaveRequest() {
@@ -115,18 +149,24 @@ CadAiStartCapture(key, *) {
     CadAiStopCapture()
     CadAiCapture := key
     OnClipboardChange(CadAiOnClipboard)
-    SetTimer(CadAiStopCapture, -180000)
+    SetTimer(CadAiCaptureTimeout, -180000)
     CadAiSetStatus("请在 CAD 里框选文字并回车；取到后自动填入。")
     RunZwcadCommand("QW2", "取文字")
 }
 
-CadAiStopCapture() {
+CadAiCaptureTimeout() {
+    CadAiStopCapture(true)
+}
+
+CadAiStopCapture(timedOut := false) {
     global CadAiCapture
     if (CadAiCapture = "")
         return
     CadAiCapture := ""
     OnClipboardChange(CadAiOnClipboard, 0)
-    SetTimer(CadAiStopCapture, 0)
+    SetTimer(CadAiCaptureTimeout, 0)
+    if timedOut
+        CadAiSetStatus("从 CAD 取文字已超时（3 分钟），如需继续请重新点击“从 CAD 取”。")
 }
 
 CadAiOnClipboard(dataType) {
@@ -159,13 +199,13 @@ CadAiRun() {
     global CadAiEdits, CadAiJob, CadAiWorkDir
     title := "AI 改 CAD 文字"
     if IsObject(CadAiJob) {
-        MsgBox("AI 还在处理上一次的请求，请稍等。", title, "Icon!")
+        MsgBox("AI 还在处理上一次的请求，请稍等。", title, "Icon!" . CadAiOwnerOpt())
         return
     }
     template := Trim(CadAiEdits["template"].Value, " `t`r`n")
     request := Trim(CadAiEdits["request"].Value, " `t`r`n")
     if (template = "") {
-        MsgBox("请先填好模板文字。", title, "Icon!")
+        MsgBox("请先填好模板文字。", title, "Icon!" . CadAiOwnerOpt())
         return
     }
     CadAiSaveRequest()
@@ -189,7 +229,7 @@ CadAiReadImage() {
     global CadAiJob, CadAiWorkDir
     title := "图片识别"
     if IsObject(CadAiJob) {
-        MsgBox("AI 还在处理上一次的请求，请稍等。", title, "Icon!")
+        MsgBox("AI 还在处理上一次的请求，请稍等。", title, "Icon!" . CadAiOwnerOpt())
         return
     }
     DirCreate(CadAiWorkDir)
@@ -199,7 +239,7 @@ CadAiReadImage() {
         if FileExist(image)
             FileDelete(image)
         if !CadAiSaveClipboardPng(image) || !FileExist(image) {
-            MsgBox("读取剪贴板图片失败。", title, "Icon!")
+            MsgBox("读取剪贴板图片失败。", title, "Icon!" . CadAiOwnerOpt())
             return
         }
     } else {
@@ -263,7 +303,7 @@ CadAiStartJob(arguments, paths, kind) {
     global CadAiJob, CadAiEdits, CadAiWorkDir, CadAiConfigPath
     script := A_ScriptDir . "\..\tools\cad_ai_text.py"
     pid := 0
-    try Run('python "' . script . '" ' . arguments . ' --config "' . CadAiConfigPath . '"', CadAiWorkDir, "Hide", &pid)
+    try Run('python "' . script . '" ' . arguments . ' --engine "' . CadAiTextConfigEngine() . '" --config "' . CadAiConfigPath . '"', CadAiWorkDir, "Hide", &pid)
     catch as err {
         MsgBox("启动 Python 失败：" . err.Message, "AI 改 CAD 文字", "Icon!")
         return
@@ -272,7 +312,7 @@ CadAiStartJob(arguments, paths, kind) {
     if (kind = "run")
         CadAiEdits["result"].Value := ""
     CadAiEdits["report"].Value := ""
-    SetTimer(CadAiPoll, 500)
+    SetTimer(CadAiPoll, 80)
 }
 
 CadAiPoll() {
@@ -312,7 +352,7 @@ CadAiCopyResult() {
     global CadAiEdits
     text := Trim(CadAiEdits["result"].Value, " `t`r`n")
     if (text = "") {
-        MsgBox("还没有结果。", "AI 改 CAD 文字", "Icon!")
+        MsgBox("还没有结果。", "AI 改 CAD 文字", "Icon!" . CadAiOwnerOpt())
         return
     }
     A_Clipboard := text
@@ -323,7 +363,21 @@ CadAiWriteBack() {
     global CadAiEdits
     text := Trim(CadAiEdits["result"].Value, " `t`r`n")
     if (text = "") {
-        MsgBox("还没有结果。", "AI 改 CAD 文字", "Icon!")
+        MsgBox("还没有结果。", "AI 改 CAD 文字", "Icon!" . CadAiOwnerOpt())
+        return
+    }
+    badLine := 0, badSample := ""
+    for idx, line in StrSplit(text, "`n", "`r") {
+        if (Trim(line, " `t") = "")
+            continue
+        if !RegExMatch(line, "^\s*-?\d+(?:\.\d*)?,-?\d+(?:\.\d*)? ") {
+            badLine := idx
+            badSample := SubStr(line, 1, 40)
+            break
+        }
+    }
+    if badLine {
+        MsgBox("结果第 " . badLine . " 行不是“x,y 文字”格式，已阻止写入以免写乱图纸：`n" . badSample, "AI 改 CAD 文字", "Icon!" . CadAiOwnerOpt())
         return
     }
     A_Clipboard := text
@@ -348,6 +402,77 @@ CadAiProviderText() {
     return "当前 AI：" . (provider = "anthropic" ? "Anthropic 兼容" : "OpenAI 兼容") . " · " . model
 }
 
+CadAiSaveConfigIni(section, key, val) {
+    global CadAiConfigPath
+    if !FileExist(CadAiConfigPath) {
+        SplitPath(CadAiConfigPath, , &dir)
+        DirCreate(dir)
+        FileAppend("", CadAiConfigPath, "UTF-16")
+    }
+    IniWrite(val, CadAiConfigPath, section, key)
+}
+
+CadAiAgyModelPresets() {
+    return [
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-low",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "gemini-3.8-flash-medium",
+        "gemini-3.8-flash-high",
+        "claude-sonnet-5-5-medium",
+        "claude-sonnet-5-5-high",
+        "claude-opus-5-5-medium",
+        "claude-opus-5-5-high"
+    ]
+}
+
+CadAiAgyModel() {
+    global CadAiConfigPath
+    model := Trim(IniRead(CadAiConfigPath, "antigravity", "model", "gemini-4-hydrogen-medium"))
+    return model != "" ? model : "gemini-4-hydrogen-medium"
+}
+
+CadAiTextConfigEngine() {
+    global CadAiConfigPath
+    eng := Trim(IniRead(CadAiConfigPath, "cad_text", "engine", "api"))
+    return (eng = "antigravity") ? "antigravity" : "api"
+}
+
+CadAiEngineLabel(section, fallbackEngine := "api") {
+    global CadAiConfigPath
+    eng := Trim(IniRead(CadAiConfigPath, section, "engine", fallbackEngine))
+    if (eng = "antigravity")
+        return "当前 AI：Antigravity · " . CadAiAgyModel()
+    return CadAiProviderText()
+}
+
+CadAiWarmAgy(channel, isReset := false, prewarm := true) {
+    script := A_ScriptDir . "\..\tools\agy_daemon.py"
+    if !FileExist(script)
+        return
+    subcmd := isReset ? ("reset" . (prewarm ? "" : " --no-prewarm --if-running")) : "warm"
+    pid := 0
+    try Run('python "' . script . '" ' . subcmd . ' --channel "' . channel . '" --model "' . CadAiAgyModel() . '"', A_ScriptDir . "\..", "Hide", &pid)
+}
+
+CadAiTextEngineChanged() {
+    global CadAiUi
+    if !IsObject(CadAiUi)
+        return
+    eng := (CadAiUi["engine"].Value = 2) ? "antigravity" : "api"
+    CadAiSaveConfigIni("cad_text", "engine", eng)
+    CadAiUi["provider"]["text"] := CadAiEngineLabel("cad_text", "api")
+    ModernPanelInvalidate(CadAiUi)
+    if (eng = "antigravity") {
+        CadAiWarmAgy("text", false)
+        CadAiSetStatus("已切换到 Antigravity (常驻)，正在后台预热……")
+    } else {
+        CadAiSetStatus("已切换到原有 API 配置（DeepSeek 等）。")
+    }
+}
+
 ; 用当前 Windows 账户加密，返回 Base64；只有同一台电脑的同一账户能解开
 CadAiProtect(text) {
     size := StrPut(text, "UTF-8") - 1
@@ -370,11 +495,15 @@ CadAiProtect(text) {
     return StrGet(encoded)
 }
 
-OpenCadAiSettings(*) {
+; ownerHwnd：从哪个窗口打开（“AI 改 CAD 选中文字”窗口也共用这份设置）；不给时用 AI 改文字窗口
+OpenCadAiSettings(ownerHwnd := 0, *) {
     global CadAiSettingsUi, CadAiConfigPath, CadAiUi
     CadAiSettingsClose()
     colors := ModernPanelColors()
-    ui := ModernPanelCreate("AI 设置", "-MinimizeBox -MaximizeBox +0x2000000 +Owner" . CadAiUi["gui"].Hwnd, true)
+    if (!ownerHwnd && IsObject(CadAiUi))
+        ownerHwnd := CadAiUi["gui"].Hwnd
+    ui := ModernPanelCreate("AI 设置", "-MinimizeBox -MaximizeBox +0x2000000" . (ownerHwnd ? " +Owner" . ownerHwnd : ""), true)
+    ui["ownerHwnd"] := ownerHwnd
     panel := ui["gui"]
     panel.SetFont("s10", "Microsoft YaHei UI")
     CadAiSettingsUi := ui
@@ -387,8 +516,35 @@ OpenCadAiSettings(*) {
     CadAiSettingsField(ui, "url", 138, "请求地址", "")
     CadAiSettingsField(ui, "key", 204, "API Key", "Password")
     CadAiSettingsField(ui, "model", 270, "模型名称", "")
-    ModernPanelLabelAt(ui, 22, 334, 436, 38, "API Key 用当前 Windows 账户加密，保存在本机，不进同步目录，也不会显示出来。"
-        , ModernPanelTextStyle(colors["secondary"], 9, false, "left", true))
+    isCmdOwner := false
+    if (ownerHwnd) {
+        try isCmdOwner := WinGetTitle("ahk_id " . ownerHwnd) = "AI 执行 CAD 指令"
+    }
+    if !isCmdOwner {
+        ModernPanelLabelAt(ui, 22, 336, 436, 20, "Antigravity 常驻模型（仅改文字/选中面板，可下拉选择或手填）"
+            , ModernPanelTextStyle(colors["secondary"], 9, true))
+        presets := CadAiAgyModelPresets()
+        curModel := CadAiAgyModel()
+        pickIdx := 0
+        for idx, item in presets {
+            if (item = curModel) {
+                pickIdx := idx
+                break
+            }
+        }
+        if !pickIdx {
+            presets.InsertAt(1, curModel)
+            pickIdx := 1
+        }
+        cb := panel.AddComboBox("x20 y362 w440", presets)
+        cb.Choose(pickIdx)
+        ui["agyModel"] := cb
+        ModernPanelLabelAt(ui, 22, 400, 436, 38, "API Key 用当前 Windows 账户加密，保存在本机，不进同步目录，也不会显示出来。"
+            , ModernPanelTextStyle(colors["secondary"], 9, false, "left", true))
+    } else {
+        ModernPanelLabelAt(ui, 22, 334, 436, 38, "API Key 用当前 Windows 账户加密，保存在本机，不进同步目录，也不会显示出来。"
+            , ModernPanelTextStyle(colors["secondary"], 9, false, "left", true))
+    }
 
     format := IniRead(CadAiConfigPath, "general", "format", "anthropic")
     drafts := Map()
@@ -411,12 +567,14 @@ OpenCadAiSettings(*) {
     ui["openai"].OnEvent("Click", (*) => CadAiSettingsLoad(ui, "openai"))
 
     tileW := 140
-    ModernPanelTile(ui, 20, 380, tileW, 38, "保存", CadAiSettingsSave.Bind(false), true)
-    ModernPanelTile(ui, 170, 380, tileW, 38, "保存并测试", CadAiSettingsSave.Bind(true), true)
-    ModernPanelTile(ui, 320, 380, tileW, 38, "取消", CadAiSettingsClose, true)
+    btnY := isCmdOwner ? 380 : 446
+    winH := isCmdOwner ? 434 : 500
+    ModernPanelTile(ui, 20, btnY, tileW, 38, "保存", CadAiSettingsSave.Bind(false), true)
+    ModernPanelTile(ui, 170, btnY, tileW, 38, "保存并测试", CadAiSettingsSave.Bind(true), true)
+    ModernPanelTile(ui, 320, btnY, tileW, 38, "取消", CadAiSettingsClose, true)
     panel.OnEvent("Close", (*) => CadAiSettingsClose())
     panel.OnEvent("Escape", (*) => CadAiSettingsClose())
-    panel.Show("w480 h434 Center")
+    panel.Show("w480 h" . winH . " Center")
 }
 
 CadAiSettingsField(ui, key, y, title, options) {
@@ -480,13 +638,51 @@ CadAiSettingsSave(thenTest, *) {
         if (draft["key"] != "")
             IniWrite(CadAiProtect(draft["key"]), CadAiConfigPath, name, "api_key_dpapi")
     }
+    if ui.Has("agyModel") {
+        agyModel := Trim(ui["agyModel"].Text)
+        if (agyModel = "")
+            agyModel := "gemini-4-hydrogen-medium"
+        IniWrite(agyModel, CadAiConfigPath, "antigravity", "model")
+    }
+    ownerHwnd := ui.Has("ownerHwnd") ? ui["ownerHwnd"] : 0
     CadAiSettingsClose()
     if IsObject(CadAiUi) {
-        CadAiUi["provider"]["text"] := CadAiProviderText()
+        CadAiUi["provider"]["text"] := CadAiEngineLabel("cad_text", "api")
         CadAiSetStatus("AI 设置已保存。")
+        if (CadAiTextConfigEngine() = "antigravity")
+            CadAiWarmAgy("text", false)
     }
-    if thenTest
-        CadAiTest()
+    CadAiCallIfDefined("CadAiSelOnSettingsSaved")   ; “AI 改 CAD 选中文字”窗口（单独测试本文件时没有这个函数）
+    CadAiCallIfDefined("CadAiCmdOnSettingsSaved")   ; “AI 执行 CAD 指令”窗口（单独测试本文件时没有这个函数）
+    if thenTest {
+        tested := false
+        if (ownerHwnd && IsObject(CadAiUi) && ownerHwnd = CadAiUi["gui"].Hwnd) {
+            CadAiTest()
+            tested := true
+        }
+        if !tested
+            tested := CadAiCallIfDefined("CadAiSelTestAi", ownerHwnd)
+        if !tested
+            tested := CadAiCallIfDefined("CadAiCmdTestAi", ownerHwnd)
+        if (!tested && IsObject(CadAiUi))
+            CadAiTest()
+    }
+}
+
+CadAiCallIfDefined(name, args*) {
+    fn := ""
+    try fn := %name%
+    if (fn != "" && HasMethod(fn))
+        return fn(args*)
+    return false
+}
+
+CadAiSettingsCloseIfOwned(ownerHwnd) {
+    global CadAiSettingsUi
+    if (!ownerHwnd || !IsObject(CadAiSettingsUi))
+        return
+    if (CadAiSettingsUi.Has("ownerHwnd") && CadAiSettingsUi["ownerHwnd"] = ownerHwnd)
+        CadAiSettingsClose()
 }
 
 CadAiSettingsClose(*) {
@@ -497,3 +693,18 @@ CadAiSettingsClose(*) {
     CadAiSettingsUi := ""
     CadAiDestroyWindow(ui)
 }
+
+CadAiRequestFocused() {
+    global CadAiUi, CadAiEdits
+    if !IsObject(CadAiUi) || !CadAiEdits.Has("request")
+        return false
+    hwnd := CadAiUi["gui"].Hwnd
+    if !WinActive("ahk_id " . hwnd)
+        return false
+    try return ControlGetFocus("ahk_id " . hwnd) = CadAiEdits["request"].Hwnd
+    return false
+}
+
+#HotIf CadAiRequestFocused()
+^Enter::CadAiRun()
+#HotIf

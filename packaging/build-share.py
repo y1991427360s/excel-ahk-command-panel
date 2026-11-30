@@ -96,6 +96,20 @@ def build_pdf_tools(payload, work):
     shutil.copy2(work / 'dist/pdf-tools.exe', payload / 'pdf-tools.exe')
 
 
+def build_cable_workbook_tool(payload, work):
+    """把清册导出器随包提供；项目模板由使用者自行选择，不包含在分享包中。"""
+    source = PROJECT / 'tools/cable_workbook_export.py'
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    excludes = ['numpy', 'pandas', 'matplotlib', 'scipy', 'tkinter', 'PIL', 'lxml', 'IPython']
+    subprocess.run([sys.executable, '-m', 'PyInstaller', '--onefile', '--noconsole', '--clean', '--noconfirm',
+                    *[arg for name in excludes for arg in ('--exclude-module', name)],
+                    '--name', 'cable-workbook-export', '--distpath', str(work / 'dist'),
+                    '--workpath', str(work / 'build'), '--specpath', str(work), str(source)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    shutil.copy2(work / 'dist/cable-workbook-export.exe', payload / 'cable-workbook-export.exe')
+
+
 def recycle(path):
     """移到回收站（误删可以找回）；失败时抛出异常，不会直接永久删除。"""
     command = ("Add-Type -AssemblyName Microsoft.VisualBasic; "
@@ -132,6 +146,7 @@ def build(output, keep_old=False):
         script, function_count = build_panel_script()
         (payload / 'spreadsheet-panel.ahk').write_text(script, encoding='utf-8-sig')
         build_pdf_tools(payload, temp / 'pyinstaller')
+        build_cable_workbook_tool(payload, temp / 'cable-pyinstaller')
         runtime = Path(r'C:\Program Files\AutoHotkey')
         runtime_version = subprocess.check_output(['powershell.exe', '-NoProfile', '-Command',
             "(Get-Item 'C:\\Program Files\\AutoHotkey\\v2\\AutoHotkey64.exe').VersionInfo.ProductVersion"], text=True).strip()

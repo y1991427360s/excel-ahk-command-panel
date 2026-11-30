@@ -107,7 +107,7 @@ UninstallShare(root, noShortcuts, shortcutRoot) {
         for directory in SetupShortcutDirectories(shortcutRoot)
             RemoveShareShortcuts(directory, root, [ShareShortcutName, "表格工具面板（分享版）.lnk"])
     }
-    for name in ["AutoHotkey64.exe", "spreadsheet-panel.ahk", "pdf-tools.exe", "AutoHotkey-license.txt", "AutoHotkey-source.txt", "AutoHotkey-source.zip", "使用说明.txt"] {
+    for name in ["AutoHotkey64.exe", "spreadsheet-panel.ahk", "pdf-tools.exe", "cable-workbook-export.exe", "AutoHotkey-license.txt", "AutoHotkey-source.txt", "AutoHotkey-source.zip", "使用说明.txt"] {
         path := root . "\" . name
         if FileExist(path)
             FileDelete(path)

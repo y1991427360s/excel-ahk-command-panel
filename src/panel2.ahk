@@ -1,10 +1,17 @@
-; ===== 2号自动化面板（个人专用，不进分享包）=====
+﻿; ===== 2号自动化面板（个人专用，不进分享包）=====
 ; 默认 Alt+Q 打开。外观与自动化面板一致，与它同进程但互不引用：自动化面板的代码和设置里都不出现 2号面板。
-; 页面：常用软件、常用文件夹（双击打开，右键管理，可从资源管理器拖进来）、文件处理（视频、HTML）、默认输入法、快捷键。
+; 页面：常用软件、常用文件夹（双击打开，右键管理，可从资源管理器拖进来）、待办与日历、文件处理、默认输入法、快捷键。
 ; 快捷键自成一个作用域（见 custom-hotkeys.ahk 的 CustomHotkeyAddScope）：打开 2号面板的快捷键（id panel2.open）、
 ; 文件处理功能和每个常用软件 / 文件夹都可绑定，只在本面板“快捷键”页设置，配置在 %LOCALAPPDATA%\AutoHotkeyPanel\panel2-hotkeys.ini。
 ; 快捷方式清单保存在 %LOCALAPPDATA%\AutoHotkeyPanel\panel2-shortcuts.tsv（UTF-8 带 BOM，每行：类型<Tab>名称<Tab>路径[<Tab>颜色]；
 ; 集合行路径为 group:<编号>，第 5 列是成员路径，以 | 分隔）。
+
+#Include panel2-prompts.ahk
+#Include panel2-sync.ahk
+#Include panel2-tasks.ahk
+#Include panel2-skills.ahk
+#Include panel2-styles.ahk
+#Include panel2-chrome.ahk
 
 global AutomationPanel2Gui := ""
 global AutomationPanel2Ui := ""
@@ -30,6 +37,12 @@ AutomationPanel2Pages() {
     static pages := [
         Map("key", "apps", "title", "常用软件", "icon", Chr(0xE71D)),
         Map("key", "folders", "title", "常用文件夹", "icon", Chr(0xE8B7)),
+        Map("key", "chrome", "title", "Chrome", "icon", Chr(0xE774)),
+        Map("key", "prompts", "title", "提示词投放", "icon", Chr(0xE8F2)),
+        Map("key", "sync", "title", "WebDAV 同步", "icon", Chr(0xE895)),
+        Map("key", "skills", "title", "技能总览", "icon", Chr(0xE8F1)),
+        Map("key", "styles", "title", "前端风格", "icon", Chr(0xE790)),
+        Map("key", "calendar", "title", "待办与日历", "icon", Chr(0xE787)),
         Map("key", "files", "title", "文件处理", "icon", Chr(0xE8A5)),
         Map("key", "ime", "title", "默认输入法", "icon", Chr(0xE765)),
         Map("key", "hotkeys", "title", "快捷键", "icon", Chr(0xE713))
@@ -66,15 +79,16 @@ OpenAutomationPanel2FromHotkey(forceOpen := false, *) {
     }
 }
 
-; 打开面板：读取一次选区快照（视频、HTML 功能要用），再按选区决定默认页面。
+; 打开面板：读取一次选区快照（视频、HTML、Markdown 功能要用），再按选区决定默认页面。
 ShowAutomationPanel2() {
     global AutomationSelectedFilePaths, AutomationPanel2LastPage, AutomationPanel2Query
     CaptureAutomationContext()
+    Panel2PromptCaptureTarget()
     AutomationPanel2Query := ""
     page := AutomationPanel2LastPage
     for filePath in AutomationSelectedFilePaths {
         SplitPath(filePath, , , &extension)
-        if RegExMatch(extension, "i)^(mp4|mov|mkv|avi|webm|m4v|wmv|flv|html?|mhtml?)$") {
+        if RegExMatch(extension, "i)^(mp4|mov|mkv|avi|webm|m4v|wmv|flv|html?|mhtml?|md|markdown)$") {
             page := "files"
             break
         }
@@ -115,15 +129,22 @@ Panel2Build(page, rebuild := false) {
     ModernPanelLabelAt(ui, 26, 20, 146, 26, "2号自动化面板", ModernPanelTextStyle(colors["text"], 13, true))
     ModernPanelLabelAt(ui, 26, 46, 146, 18, Panel2HotkeyText(), ModernPanelTextStyle(colors["secondary"], 9))
     navItems := Map()
-    navY := 84
+    navY := 76
     for item in AutomationPanel2Pages() {
-        navItems[item["key"]] := ModernPanelAddElement(ui, 14, navY, 160, 34, item["title"]
+        navItems[item["key"]] := ModernPanelAddElement(ui, 14, navY, 160, 32, item["title"]
             , AutomationPanelNavStyle("", colors["text"], false, item["icon"], colors["icon"]), ""
             , Panel2SelectPage.Bind(ui, item["key"]))
         navItems[item["key"]]["icon"] := item["icon"]
-        navY += 38
+        navY += 32
     }
     ui["nav"] := navItems
+    taskStyle := ModernPanelDecorate(ModernPanelStyle("FFFFFF", colors["text"]), colors["tileBorder"], Chr(0xE73A), colors["icon"])
+    taskHover := ModernPanelDecorate(ModernPanelStyle("F1F3F6", colors["text"]), colors["tileBorder"], Chr(0xE73A), colors["iconHover"])
+    ModernPanelAddElement(ui, 14, 438, 160, 40, "打开待办", taskStyle, taskHover, Panel2OpenTasks)
+    ModernPanelAddElement(ui, 14, 486, 160, 34, "查看日历"
+        , AutomationPanelNavStyle("", colors["text"], false, Chr(0xE787), colors["icon"])
+        , AutomationPanelNavStyle(colors["tileHover"], colors["text"], false, Chr(0xE787), colors["iconHover"])
+        , Panel2ShowCalendar.Bind(ui))
     ModernPanelLabelAt(ui, 26, 546, 160, 20, "Esc 关闭 · Ctrl+Tab 切换", ModernPanelTextStyle(colors["secondary"], 9))
     separatorStyle := ModernPanelStyle(colors["separator"], colors["text"])
     separatorStyle["radius"] := 0
@@ -194,10 +215,14 @@ Panel2Build(page, rebuild := false) {
         }
         Panel2ShortcutGrid(ui, pageKey, items, colors)
         hint := ModernPanelLabelAt(ui, contentX + 6, ui["grids"][pageKey]["top"] + 4, contentW - 6, 40, ""
-            , ModernPanelTextStyle(colors["secondary"], 10))
+            , ModernPanelTextStyle(colors["secondary"], 10, false, "left", true))
         hint["hidden"] := true
         ui["emptyHints"][pageKey] := hint
     }
+
+    ui["contentRect"] := [contentX, contentY, contentW]
+    ui["builtPages"] := Map("apps", true, "folders", true, "skills", true, "files", true)
+    Panel2BuildSkills(ui, contentX, contentY, contentW)
 
     ModernPanelBeginPage(ui, "files", contentX, contentY, contentW)
     ModernPanelSection(ui, "视频")
@@ -206,12 +231,70 @@ Panel2Build(page, rebuild := false) {
     ModernPanelSpace(ui, 6)
     ModernPanelSection(ui, "网页")
     ModernPanelRow(ui, ["HTML 转 PDF", ConvertSelectedHtmlFilesToPdf, hasFiles, Chr(0xE774)])
+    ModernPanelSpace(ui, 6)
+    ModernPanelSection(ui, "Markdown")
+    ModernPanelRow(ui, ["Markdown 转 Word", ConvertSelectedMarkdownFiles.Bind("docx"), hasFiles, Chr(0xE8A5)]
+        , ["Markdown 转 PDF", ConvertSelectedMarkdownFiles.Bind("pdf"), hasFiles, Chr(0xEA90)])
     ModernPanelNote(ui, hasFiles
-        ? "视频转为同目录同名 GIF；压缩视频放进同目录新建的“压缩视频”文件夹；HTML 转为同目录同名 PDF。覆盖前会确认。"
-        : "请先在资源管理器或桌面选中视频或 HTML 文件，再按 " . Panel2HotkeyText() . "。", 3)
+        ? "视频转为同目录同名 GIF；压缩视频放进同目录新建的“压缩视频”文件夹；HTML、Markdown 转为同目录同名 PDF / Word。覆盖前会确认。"
+        : "请先在资源管理器或桌面选中视频、HTML 或 Markdown 文件，再按 " . Panel2HotkeyText() . "。", 3)
 
+    ; 搜索框：无边框输入框，底色与圆角框一致，带灰色占位提示
+    box := Panel2SearchBox()
+    panel.SetFont("s10 c1F2329", "Microsoft YaHei UI")
+    search := panel.AddEdit("x" . (box[1] + 36) . " y" . (box[2] + 8) . " w" . (box[3] - 36 - 34) . " h20 -E0x200 -Wrap Background" . Panel2SearchFill(), AutomationPanel2Query)
+    SendMessage(0x1501, 1, StrPtr("搜索名称或拼音首字母"), search)   ; EM_SETCUEBANNER
+    search.OnEvent("Change", Panel2OnSearchChange)
+    ui["search"] := search
+
+    AutomationPanel2Gui := panel
+    AutomationPanel2Ui := ui
+    createdTime := A_TickCount
+    panel.OnEvent("Close", Panel2OnClose)
+    panel.OnEvent("Escape", Panel2OnEscape.Bind(createdTime))
+    panel.OnEvent("DropFiles", Panel2OnDropFiles)
+    Panel2ApplySearch(ui, false)
+    Panel2SelectPage(ui, page)
+    panel.Show("w656 h586 " . (position != "" ? position : "Center"))
+    if (page = "apps" || page = "folders") {
+        search.Focus()
+        SendMessage(0xB1, -1, -1, search)   ; 光标放到末尾
+    }
+}
+
+Panel2OnClose(guiObj, *) {
+    Panel2PopupClose()
+    Panel2ChromeWatchStop()
+    guiObj.Hide()
+}
+
+Panel2EnsurePageBuilt(ui, page) {
+    if (!ui.Has("builtPages") || ui["builtPages"].Has(page))
+        return
+    ui["builtPages"][page] := true
+    rect := ui["contentRect"]
+    cx := rect[1], cy := rect[2], cw := rect[3]
+    if (page = "calendar")
+        Panel2BuildCalendar(ui, cx, cy, cw)
+    else if (page = "prompts")
+        Panel2BuildPrompts(ui, cx, cy, cw)
+    else if (page = "sync")
+        Panel2BuildSync(ui, cx, cy, cw)
+    else if (page = "styles")
+        Panel2BuildStyles(ui, cx, cy, cw)
+    else if (page = "chrome")
+        Panel2BuildChrome(ui, cx, cy, cw)
+    else if (page = "ime")
+        Panel2BuildIme(ui, cx, cy, cw)
+    else if (page = "hotkeys")
+        Panel2BuildHotkeys(ui, cx, cy, cw)
+}
+
+Panel2BuildIme(ui, contentX, contentY, contentW) {
     ModernPanelBeginPage(ui, "ime", contentX, contentY, contentW)
     ModernPanelSection(ui, "替代默认输入法")
+    startCount := ui["elements"].Length
+    top := ui["y"]
     currentTip := GetDefaultInputMethodOverride()
     ModernPanelRow(ui, ["使用语言列表(推荐)" . (currentTip = "" ? "（当前）" : "")
         , SetDefaultInputMethod.Bind("", "使用语言列表(推荐)"), currentTip != "", Chr(0xE8C4)])
@@ -222,7 +305,16 @@ Panel2Build(page, rebuild := false) {
             , !isCurrent, Chr(0xE765)])
     }
     ModernPanelNote(ui, "列表随安装的输入法自动更新；“未添加”的会先加入输入法列表再设为默认。切换后对新打开的窗口生效。", 3)
+    idx := startCount + 1
+    while (idx <= ui["elements"].Length) {
+        ui["elements"][idx]["scroll"] := "ime"
+        idx += 1
+    }
+    ModernPanelAddScrollRegion(ui, "ime", "ime", contentX, top - 4, contentX + contentW, 574, ui["y"] + 4)
+}
 
+Panel2BuildHotkeys(ui, contentX, contentY, contentW) {
+    colors := ModernPanelColors()
     ModernPanelBeginPage(ui, "hotkeys", contentX, contentY, contentW)
     ModernPanelSection(ui, "2号面板的快捷键")
     ModernPanelRow(ui, ["设置快捷键…", OpenCustomHotkeyWindow.Bind("panel2"), true, Chr(0xE713)])
@@ -241,28 +333,6 @@ Panel2Build(page, rebuild := false) {
         ModernPanelLabelAt(ui, contentX + 262, ui["y"], 158, 30, item["key"], ModernPanelTextStyle(colors["secondary"], 10, true, "right"))
         ui["y"] += 34
     }
-
-    ; 搜索框：无边框输入框，底色与圆角框一致，带灰色占位提示
-    box := Panel2SearchBox()
-    panel.SetFont("s10 c1F2329", "Microsoft YaHei UI")
-    search := panel.AddEdit("x" . (box[1] + 36) . " y" . (box[2] + 8) . " w" . (box[3] - 36 - 34) . " h20 -E0x200 -Wrap Background" . Panel2SearchFill(), AutomationPanel2Query)
-    SendMessage(0x1501, 1, StrPtr("搜索名称或拼音首字母"), search)   ; EM_SETCUEBANNER
-    search.OnEvent("Change", Panel2OnSearchChange)
-    ui["search"] := search
-
-    AutomationPanel2Gui := panel
-    AutomationPanel2Ui := ui
-    Panel2SelectPage(ui, page)
-    createdTime := A_TickCount
-    panel.OnEvent("Close", (*) => panel.Hide())
-    panel.OnEvent("Escape", Panel2OnEscape.Bind(createdTime))
-    panel.OnEvent("DropFiles", Panel2OnDropFiles)
-    Panel2ApplySearch(ui, false)
-    panel.Show("w656 h586 " . (position != "" ? position : "Center"))
-    if (page = "apps" || page = "folders") {
-        search.Focus()
-        SendMessage(0xB1, -1, -1, search)   ; 光标放到末尾
-    }
 }
 
 ; 搜索框位置（逻辑像素）：[x, y, 宽, 高]，在内容区右上角。
@@ -278,7 +348,7 @@ Panel2SearchFill() {
 Panel2OnEscape(createdTime, guiObj, *) {
     global AutomationPanel2Query, AutomationPanel2Ui
     if Panel2PopupIsOpen()
-        return Panel2PopupClose()
+        return Panel2PopupEscape()
     if (AutomationPanel2Query != "") {
         Panel2ClearSearch()
         return
@@ -366,6 +436,7 @@ Panel2ApplySearch(ui, animate := true) {
         for tile in ui["shortcutTiles"]
             tile["style"] := tile["normalStyle"]
         ui["selectedTile"] := ""
+        ui["multi"] := []
         Panel2SetInfo(ui["infoDefault"][1], ui["infoDefault"][2])
     }
     ModernPanelInvalidate(ui)
@@ -469,7 +540,7 @@ Panel2PinyinLevel2() {
 Panel2SearchEscape() {
     global AutomationPanel2Query, AutomationPanel2Gui
     if Panel2PopupIsOpen()
-        return Panel2PopupClose()
+        return Panel2PopupEscape()
     if (AutomationPanel2Query != "")
         Panel2ClearSearch()
     else
@@ -568,7 +639,7 @@ Panel2Row(ui, items*) {
 }
 
 ; 快捷方式卡片网格：2 列柔和配色卡片（名字较长也能完整显示），带投影和真实图标；放不下时滚轮滚动。
-; 单击选中并在顶部显示路径，双击打开，右键管理，按住拖动调整顺序（其他卡片实时让位）。
+; 单击选中并在顶部显示路径，双击打开（集合卡片单击即展开），右键管理，按住拖动调整顺序（其他卡片实时让位）。
 Panel2ShortcutGrid(ui, page, items, colors) {
     global CustomHotkeyBindings
     grid := Panel2GridLayout(ui["x"], ui["y"] + 4, ui["w"])
@@ -589,8 +660,14 @@ Panel2ShortcutGrid(ui, page, items, colors) {
         element["selectedStyle"] := Panel2CardStyle(item, exists, keyText, "selected")
         element["exists"] := exists
         element["item"] := item
-        element["onClick"] := Panel2SelectShortcut.Bind(ui, element, item)
-        element["onDoubleClick"] := Panel2IsGroup(item) ? Panel2GroupPopup.Bind(item) : Panel2OpenShortcut.Bind(item)
+        if Panel2IsGroup(item) {
+            ; 集合：单击直接展开（展开时会顺带选中这张卡片）
+            element["onClick"] := Panel2GroupPopup.Bind(item)
+        } else {
+            ; 单击选中；按住 Ctrl 单击为多选（右键可一并移入集合）
+            element["onClick"] := Panel2ClickShortcut.Bind(ui, element, item)
+            element["onDoubleClick"] := Panel2DoubleClickShortcut.Bind(ui, element, item)
+        }
         element["onRightClick"] := Panel2ShortcutMenu.Bind(item)
         grid["tiles"].Push(element)
         ui["shortcutTiles"].Push(element)
@@ -762,7 +839,48 @@ Panel2SelectPage(ui, page, *) {
             item["hover"] := AutomationPanelNavStyle(colors["tileHover"], colors["text"], false, item["icon"], colors["iconHover"])
         }
     }
+    Panel2EnsurePageBuilt(ui, page)
     ModernPanelShowPage(ui, page)
+    if (page != "chrome")
+        Panel2ChromeWatchStop()
+    if (page = "calendar") {
+        Panel2CalendarRefresh(ui)
+        ui["infoTitle"]["text"] := "待办与日历 · 连接现有任务网站"
+        ui["infoDetail"]["text"] := "直接查看未完成任务，勾选后回写网站；按截止日期查看日历。"
+        Panel2TasksEnsureSync()
+    } else if (page = "prompts") {
+        ui["infoTitle"]["text"] := "保存提示词 · 单击填入对话框"
+        ui["infoDetail"]["text"] := "先点目标输入框，再按 " . Panel2HotkeyText() . "；投放后由你确认发送。"
+    } else if (page = "skills") {
+        ui["infoTitle"]["text"] := "查看本机 AI 技能与接入状态"
+        ui["infoDetail"]["text"] := "Codex、Claude 与 Antigravity；按名称、说明、宿主和状态筛选。"
+    } else if (page = "styles") {
+        ui["infoTitle"]["text"] := "前端风格 · 选择参考样式"
+        ui["infoDetail"]["text"] := "单击选择，双击查看预览；右键复制构建提示词。"
+    } else if (page = "chrome") {
+        if Panel2ChromeSyncIfNeeded(ui)
+            return
+        count := ui.Has("chromeItems") ? ui["chromeItems"].Length : 0
+        ui["infoTitle"]["text"] := "Chrome 浏览器（" . count . " 个）"
+        ui["infoDetail"]["text"] := "双击卡片打开对应浏览器；目录新增快捷方式后自动同步。"
+        Panel2ChromeWatchStart()
+    } else if (page = "sync") {
+        ui["infoTitle"]["text"] := "跨设备同步个人面板"
+        ui["infoDetail"]["text"] := "各设备配置相同 WebDAV 地址，点击立即同步交换最新内容。"
+    } else if (page = "files") {
+        ui["infoTitle"]["text"] := ui["infoDefault"][1]
+        ui["infoDetail"]["text"] := AutomationSelectedFilePaths.Length ? ui["infoDefault"][2] : "选中视频、HTML 或 Markdown 文件后，直接点下方按钮转换。"
+    } else if (page = "ime") {
+        ui["infoTitle"]["text"] := "替代默认输入法"
+        ui["infoDetail"]["text"] := "选择默认输入法后对新打开的窗口生效；可随时切回语言列表。"
+    } else if (page = "hotkeys") {
+        ui["infoTitle"]["text"] := "2号自动化面板快捷键"
+        ui["infoDetail"]["text"] := "入口默认 Alt+Q，可为各项功能和常用软件/文件夹单独绑键。"
+    } else {
+        ui["infoTitle"]["text"] := ui["infoDefault"][1]
+        ui["infoDetail"]["text"] := ui["infoDefault"][2]
+    }
+    ModernPanelInvalidate(ui)
     AutomationPanel2LastPage := page
     if ui.Has("search") {
         isShortcutPage := page = "apps" || page = "folders"
@@ -783,6 +901,113 @@ CycleAutomationPanel2Page(step) {
             index := i
     index := Mod(index - 1 + step + pages.Length, pages.Length) + 1
     Panel2SelectPage(AutomationPanel2Ui, pages[index]["key"])
+}
+
+; ---------- 待办网站入口与同步任务月历 ----------
+
+Panel2ServicesPath() {
+    return EnvGet("LOCALAPPDATA") . "\AutoHotkeyPanel\panel2-services.ini"
+}
+
+Panel2TaskUrl() {
+    return Trim(IniRead(Panel2ServicesPath(), "tasks", "url", ""))
+}
+
+Panel2ValidTaskUrl(url) {
+    return RegExMatch(url, "i)^https?://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?(?:[/?#][^\s" . Chr(34) . "]*)?$") > 0
+}
+
+Panel2ConfigureTasks(*) {
+    global AutomationPanel2Gui
+    ; 归属于置顶面板，保证输入框显示在面板上方，与其他管理对话框一致。
+    try AutomationPanel2Gui.Opt("+OwnDialogs")
+    result := InputBox("填写现有待办网站的完整 HTTP / HTTPS 地址。地址只保存在本机配置中。", "设置待办网址", "w440 h140", Panel2TaskUrl())
+    if (result.Result != "OK")
+        return false
+    url := Trim(result.Value)
+    if !Panel2ValidTaskUrl(url) {
+        ShowConversionError("待办网址无效", "请填写完整的 HTTP / HTTPS 网页地址，不能包含空格或引号。")
+        return false
+    }
+    SplitPath(Panel2ServicesPath(), , &dir)
+    DirCreate(dir)
+    writeLock := Panel2ConfigLock()
+    IniWrite(url, Panel2ServicesPath(), "tasks", "url")
+    return true
+}
+
+Panel2OpenTasks(*) {
+    if (Panel2TaskUrl() = "" && !Panel2ConfigureTasks())
+        return
+    url := Panel2TaskUrl()
+    if !Panel2ValidTaskUrl(url) {
+        Panel2ConfigureTasks()
+        return
+    }
+    try {
+        Run(url)
+        ModernPanelHideAll()
+    } catch as err {
+        ShowConversionError("无法打开待办", err.Message)
+    }
+}
+
+Panel2OpenCalendar(*) {
+    global AutomationPanel2Query, AutomationPanel2Ui
+    AutomationPanel2Query := ""
+    Panel2Build("calendar", true)
+    Panel2TasksSelectTab(AutomationPanel2Ui, "calendar")
+}
+
+Panel2ShowCalendar(ui, *) {
+    Panel2SelectPage(ui, "calendar")
+    Panel2TasksSelectTab(ui, "calendar")
+}
+
+; 固定周一开头、42 格；补足相邻月份，闰年和跨年由系统日期运算处理。
+Panel2CalendarDates(month) {
+    first := SubStr(month, 1, 6) . "01000000"
+    offset := Mod(Integer(FormatTime(first, "WDay")) + 5, 7)
+    start := DateAdd(first, -offset, "Days")
+    dates := []
+    loop 42
+        dates.Push(DateAdd(start, A_Index - 1, "Days"))
+    return dates
+}
+
+Panel2CalendarMonth(month, step) {
+    total := Integer(SubStr(month, 1, 4)) * 12 + Integer(SubStr(month, 5, 2)) - 1 + step
+    total := Max(1602 * 12, Min(9998 * 12 + 11, total))
+    return Format("{:04}{:02}01000000", total // 12, Mod(total, 12) + 1)
+}
+
+Panel2BuildCalendar(ui, x, y, w) {
+    Panel2TasksBuild(ui, x, y, w)
+}
+
+Panel2CalendarRefresh(ui) {
+    Panel2TasksRender(ui)
+}
+
+Panel2CalendarMove(ui, step, *) {
+    ui["calendarMonth"] := Panel2CalendarMonth(ui["calendarMonth"], step)
+    ui["calendarSelected"] := ui["calendarMonth"]
+    Panel2CalendarRefresh(ui)
+}
+
+Panel2CalendarToday(ui, *) {
+    ui["calendarMonth"] := FormatTime(A_Now, "yyyyMM") . "01000000"
+    ui["calendarSelected"] := FormatTime(A_Now, "yyyyMMdd") . "000000"
+    Panel2CalendarRefresh(ui)
+}
+
+Panel2CalendarPick(ui, index, *) {
+    date := ui["calendarDates"][index]
+    if (Integer(SubStr(date, 1, 4)) < 1602 || Integer(SubStr(date, 1, 4)) > 9998)
+        return
+    ui["calendarSelected"] := date
+    ui["calendarMonth"] := SubStr(date, 1, 6) . "01000000"
+    Panel2CalendarRefresh(ui)
 }
 
 ; ---------- 快捷键作用域 ----------
@@ -830,9 +1055,16 @@ Panel2RefreshHotkeyWindow() {
 Panel2HotkeyCommands() {
     commands := [
         Map("id", "panel2.open", "page", "面板入口", "name", "打开 2号自动化面板", "callback", OpenAutomationPanel2FromHotkey),
+        Map("id", "panel2.chrome", "page", "Chrome", "name", "打开 Chrome 浏览器页", "callback", Panel2OpenChromePage, "noContext", true),
+        Map("id", "panel2.styles", "page", "前端风格", "name", "查看前端风格", "callback", Panel2StylesShow, "noContext", true),
+        Map("id", "panel2.skills", "page", "技能总览", "name", "查看 AI 技能", "callback", Panel2SkillsShow, "noContext", true),
+        Map("id", "panel2.tasks", "page", "待办与日历", "name", "打开待办任务", "callback", Panel2OpenTasks, "noContext", true),
+        Map("id", "panel2.calendar", "page", "待办与日历", "name", "查看日历", "callback", Panel2OpenCalendar, "noContext", true),
         Map("id", "panel2.gif", "page", "文件处理", "name", "MP4 转 GIF", "callback", ConvertSelectedVideosToGif),
         Map("id", "panel2.compressVideo", "page", "文件处理", "name", "压缩视频", "callback", CompressSelectedVideos),
-        Map("id", "panel2.htmlPdf", "page", "文件处理", "name", "HTML 转 PDF", "callback", ConvertSelectedHtmlFilesToPdf)
+        Map("id", "panel2.htmlPdf", "page", "文件处理", "name", "HTML 转 PDF", "callback", ConvertSelectedHtmlFilesToPdf),
+        Map("id", "panel2.mdWord", "page", "文件处理", "name", "Markdown 转 Word", "callback", ConvertSelectedMarkdownFiles.Bind("docx")),
+        Map("id", "panel2.mdPdf", "page", "文件处理", "name", "Markdown 转 PDF", "callback", ConvertSelectedMarkdownFiles.Bind("pdf"))
     ]
     for item in Panel2LoadShortcuts() {
         page := item["type"] = "folder" ? "常用文件夹" : "常用软件"
@@ -901,6 +1133,7 @@ Panel2LoadShortcuts() {
 }
 
 Panel2SaveShortcuts(items) {
+    writeLock := Panel2ConfigLock()
     path := Panel2ShortcutsPath()
     SplitPath(path, , &directory)
     DirCreate(directory)
@@ -1048,16 +1281,129 @@ Panel2SelectShortcut(ui, element, item, *) {
         tile["style"] := tile["normalStyle"]
     element["style"] := element["selectedStyle"]
     ui["selectedTile"] := element
+    ui["multi"] := []   ; 普通单击 / 右键 / 搜索选中都会取消 Ctrl 多选
     hotkeyId := Panel2ShortcutHotkeyId(item)
     keyText := CustomHotkeyBindings.Has(hotkeyId) ? CustomHotkeyDisplay(CustomHotkeyBindings[hotkeyId]) . " · " : ""
     if Panel2IsGroup(item) {
         names := ""
         for path in item["members"]
             names .= (names = "" ? "" : "、") . Panel2DefaultName(path)
-        Panel2SetInfo(item["name"], keyText . (names = "" ? "空集合：右键其他卡片选“移入集合”，或双击后添加。" : "双击展开：" . names))
+        Panel2SetInfo(item["name"], keyText . (names = "" ? "空集合：右键其他卡片选“移入集合”，或单击后添加。" : "单击展开：" . names))
         return
     }
     Panel2SetInfo(item["name"], keyText . (element["exists"] ? "" : "找不到：") . item["path"])
+}
+
+; ---------- Ctrl 多选 ----------
+; 按住 Ctrl 单击卡片加入 / 移出多选（只在同类型的普通卡片之间，集合不参与）；先普通单击 A、再 Ctrl 单击 B 时 A 也算在内。
+; 多选状态下右键其中任一张，菜单换成批量菜单（一并移入集合 / 新建集合）。普通单击、右键别的卡片、搜索、切页都会取消多选。
+Panel2ClickShortcut(ui, element, item, *) {
+    if GetKeyState("Ctrl")
+        return Panel2ToggleMulti(ui, element, item)
+    Panel2SelectShortcut(ui, element, item)
+}
+
+Panel2DoubleClickShortcut(ui, element, item, *) {
+    if GetKeyState("Ctrl")   ; Ctrl 连点两下当作两次多选切换，不打开
+        return Panel2ToggleMulti(ui, element, item)
+    Panel2OpenShortcut(item)
+}
+
+Panel2ToggleMulti(ui, element, item) {
+    multi := (ui.Has("multi") && IsObject(ui["multi"])) ? ui["multi"] : []
+    if (!multi.Length && ui.Has("selectedTile") && IsObject(ui["selectedTile"]) && !ModernPanelSame(ui["selectedTile"], element)) {
+        first := ui["selectedTile"]
+        if (!Panel2IsGroup(first["item"]) && !(first.Has("hidden") && first["hidden"]) && first["item"]["type"] = item["type"])
+            multi := [first]
+    }
+    if (multi.Length && multi[1]["item"]["type"] != item["type"])
+        multi := []   ; 软件和文件夹不能混选
+    found := 0
+    for index, tile in multi
+        if ModernPanelSame(tile, element)
+            found := index
+    if found
+        multi.RemoveAt(found)
+    else
+        multi.Push(element)
+
+    if (multi.Length = 1) {
+        Panel2SelectShortcut(ui, multi[1], multi[1]["item"])
+        ui["multi"] := [multi[1]]
+        return
+    }
+    for tile in ui["shortcutTiles"]
+        tile["style"] := tile["normalStyle"]
+    ui["multi"] := multi
+    if !multi.Length {
+        ui["selectedTile"] := ""
+        Panel2SetInfo(ui["infoDefault"][1], ui["infoDefault"][2])
+        return
+    }
+    names := ""
+    for tile in multi {
+        tile["style"] := tile["selectedStyle"]
+        names .= (names = "" ? "" : "、") . tile["item"]["name"]
+    }
+    ui["selectedTile"] := multi[multi.Length]
+    Panel2SetInfo("已选 " . multi.Length . " 个" . (item["type"] = "folder" ? "文件夹" : "软件")
+        , "右键可一并移入集合：" . names)
+}
+
+; 当前多选里的条目（不足 2 个返回空数组）。
+Panel2MultiItems(ui) {
+    list := []
+    if (ui.Has("multi") && IsObject(ui["multi"]) && ui["multi"].Length >= 2)
+        for tile in ui["multi"]
+            list.Push(tile["item"])
+    return list
+}
+
+; 批量右键菜单：标题“已选 N 个”，移入已有集合 / 新建集合并放入 / 取消选择。
+Panel2BatchMenu(list) {
+    global AutomationPanel2Ui
+    Panel2PopupClose()
+    colors := ModernPanelColors()
+    pop := Panel2PopupNew()
+    w := 262, pad := 8, y := pad
+    kindName := list[1]["type"] = "folder" ? "文件夹" : "软件"
+    names := ""
+    for item in list
+        names .= (names = "" ? "" : "、") . item["name"]
+    info := ModernPanelStyle("F7F8FA", colors["text"], true, "left")
+    info["radius"] := 10, info["padding"] := 12, info["size"] := 10
+    info["icon"] := Chr(0xE762), info["iconColor"] := colors["icon"]
+    info["subtext"] := names, info["subColor"] := colors["secondary"]
+    ModernPanelAddElement(pop, pad, y, w - pad * 2, 52, "已选 " . list.Length . " 个" . kindName, info)
+    y += 52 + 6
+    entries := [
+        Map("text", "一并移入集合…", "icon", Chr(0xE8F1), "action", () => Panel2MoveToGroupMenu(list), "bold", true),
+        Map("text", "新建集合并放入…", "icon", Chr(0xE710), "action", Panel2NewGroup.Bind(list[1]["type"], list)),
+        Map("sep", true),
+        Map("text", "取消选择", "icon", Chr(0xE711), "action", () => Panel2ApplySearch(AutomationPanel2Ui, false))
+    ]
+    for en in entries {
+        if en.Has("sep") {
+            Panel2PopupSeparator(pop, w, &y)
+            continue
+        }
+        Panel2PopupItem(pop, pad, y, w - pad * 2, en)
+        y += 34
+    }
+    Panel2PopupShow(pop, w, y + pad)
+}
+
+; 把一个条目或条目数组整理成“清单里还在、非集合、同类型”的条目，按清单（显示）顺序排列。
+Panel2ResolveItems(items, itemOrList) {
+    list := Type(itemOrList) = "Array" ? itemOrList : [itemOrList]
+    keys := Map()
+    for item in list
+        keys[item["type"] . "|" . StrLower(item["path"])] := true
+    result := []
+    for current in items
+        if (!Panel2IsGroup(current) && keys.Has(current["type"] . "|" . StrLower(current["path"])))
+            result.Push(current)
+    return result
 }
 
 Panel2OpenShortcut(item, *) {
@@ -1093,11 +1439,17 @@ Panel2Launch(item) {
 global Panel2Popup := ""
 global Panel2PopupTimer := ""
 global Panel2PopupMouseDown := false
+global Panel2PopupEscapeDown := false
 
 Panel2ShortcutMenu(item, *) {
     global AutomationPanel2Ui
     Panel2PopupClose()
     ui := AutomationPanel2Ui
+    ; 右键的是 Ctrl 多选里的一张：换成批量菜单，多选保持
+    multiItems := Panel2MultiItems(ui)
+    for current in multiItems
+        if (current["type"] = item["type"] && current["path"] = item["path"])
+            return Panel2BatchMenu(multiItems)
     ; 右键的条目同时选中，让人看清操作的是哪一张卡片
     for tile in ui["shortcutTiles"]
         if (tile["item"]["type"] = item["type"] && tile["item"]["path"] = item["path"]) {
@@ -1139,6 +1491,8 @@ Panel2ShortcutMenu(item, *) {
             Map("text", "移入集合…", "icon", Chr(0xE8F1), "action", () => Panel2MoveToGroupMenu(item))
         ]
     }
+    if (!isGroup && item["type"] = "folder" && Panel2StyleIsFolder(item["path"]))
+        entries.InsertAt(2, Map("text", "复制构建提示词", "icon", Chr(0xE8C8), "action", Panel2StyleShortcutPrompt.Bind(item)))
     for en in entries {
         if en.Has("sep") {
             Panel2PopupSeparator(pop, w, &y)
@@ -1192,17 +1546,20 @@ Panel2ShortcutMenu(item, *) {
 }
 
 ; 新建一个自绘弹窗（不抢焦点，归 2号面板所有）。
-Panel2PopupNew() {
+Panel2PopupNew(parent := "") {
     global AutomationPanel2Gui
     colors := ModernPanelColors()
-    pop := ModernPanelCreate("2号面板菜单", "-Caption +ToolWindow +AlwaysOnTop +E0x08000000 +Owner" . AutomationPanel2Gui.Hwnd, true)
+    owner := IsObject(parent) ? parent["gui"].Hwnd : AutomationPanel2Gui.Hwnd
+    pop := ModernPanelCreate("2号面板菜单", "-Caption +ToolWindow +AlwaysOnTop +E0x08000000 +Owner" . owner, true)
+    if IsObject(parent)
+        pop["parentPopup"] := parent
     try DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", pop["gui"].Hwnd, "UInt", 34, "UInt*", ModernPanelColorRef(colors["tileBorder"]), "UInt", 4)
     return pop
 }
 
 ; 显示弹窗：默认在鼠标右下方，也可指定屏幕坐标；放不下就往上 / 往左挪。
 Panel2PopupShow(pop, w, height, screenX := "", screenY := "") {
-    global AutomationPanel2Gui, Panel2Popup, Panel2PopupTimer, Panel2PopupMouseDown, Panel2PopupLastPos
+    global AutomationPanel2Gui, Panel2Popup, Panel2PopupTimer, Panel2PopupMouseDown, Panel2PopupLastPos, Panel2PopupEscapeDown
     scale := A_ScreenDPI / 96
     if (screenX = "") {
         CoordMode("Mouse", "Screen")
@@ -1218,13 +1575,14 @@ Panel2PopupShow(pop, w, height, screenX := "", screenY := "") {
     Panel2Popup := pop
     pop["gui"].Show("NA x" . x . " y" . y . " w" . w . " h" . height)
     Panel2PopupMouseDown := Panel2AnyMouseDown()
+    Panel2PopupEscapeDown := GetKeyState("Escape", "P")
     Panel2PopupTimer := Panel2PopupWatch
     SetTimer(Panel2PopupTimer, 60)
 }
 
 ; ---------- 集合 ----------
-; 一张卡片里放多个软件或文件夹。双击（或搜索时回车）在面板中间展开一个方框，里面是成员的柔彩卡片：
-; 单击打开，右键可打开所在位置或移出集合（放回列表）；标题行右边“添加”直接选择添加。
+; 一张卡片里放多个软件或文件夹。单击（或搜索时回车）在面板中间展开一个方框，里面是成员的柔彩卡片：
+; 双击打开（与外面普通卡片一致），右键可打开所在位置或移出集合（放回列表）；标题行右边“添加”直接选择添加。
 ; 成员也可以从其他卡片的右键菜单“移入集合…”进来。
 global Panel2PopupLastPos := ""
 
@@ -1250,11 +1608,12 @@ Panel2GroupPopup(group, *) {
     isApp := group["type"] = "app"
     count := group["members"].Length
     pop := Panel2PopupNew()
+    pop["groupPath"] := group["path"]
     w := 452, pad := 16
 
     ; 标题行：左边集合名和项数，右边“添加”圆角按钮
     ModernPanelLabelAt(pop, pad + 2, 14, w - pad * 2 - 110, 28, group["name"], ModernPanelTextStyle(colors["text"], 12, true))
-    ModernPanelLabelAt(pop, pad + 2, 42, w - pad * 2 - 110, 18, count ? count . " 项 · 单击打开，右键管理" : "空集合"
+    ModernPanelLabelAt(pop, pad + 2, 42, w - pad * 2 - 110, 18, count ? count . " 项 · 双击打开，右键管理" : "空集合"
         , ModernPanelTextStyle(colors["secondary"], 9))
     addX := w - pad - 90
     addStyle := ModernPanelDecorate(ModernPanelStyle("FFFFFF", colors["text"]), colors["tileBorder"], Chr(0xE710), colors["icon"])
@@ -1279,6 +1638,12 @@ Panel2GroupPopup(group, *) {
     rows := (count + columns - 1) // columns
     shownRows := Min(rows, 5)
     bottom := top + shownRows * (tileH + gap) - gap
+    ; 成员也能按住拖动排序：与外面的卡片共用 Panel2OnDragMove（按 grids 里的格子让位），松手按新顺序写回集合
+    grid := Map("left", pad, "top", top, "columns", columns, "gap", gap, "tileW", tileW, "tileH", tileH
+        , "stepX", tileW + gap, "stepY", tileH + gap, "tiles", [])
+    pop["grids"] := Map("members", grid)
+    pop["onDragMove"] := Panel2OnDragMove
+    pop["onDragEnd"] := Panel2OnMemberDragEnd.Bind(group)
     for index, path in group["members"] {
         member := Panel2MemberItem(path)
         exists := Panel2ShortcutExists(member)
@@ -1287,9 +1652,14 @@ Panel2GroupPopup(group, *) {
         x := pad + Mod(index - 1, columns) * (tileW + gap)
         y := top + ((index - 1) // columns) * (tileH + gap)
         card := ModernPanelAddElement(pop, x, y, tileW, tileH, member["name"]
-            , Panel2CardStyle(member, exists, keyText, "normal"), Panel2CardStyle(member, exists, keyText, "hover")
-            , Panel2PopupAction(Panel2OpenShortcut.Bind(member)))
+            , Panel2CardStyle(member, exists, keyText, "normal"), Panel2CardStyle(member, exists, keyText, "hover"), "")
+        card["onDoubleClick"] := Panel2PopupAction(Panel2OpenShortcut.Bind(member))
         card["onRightClick"] := Panel2MemberMenu.Bind(group, path)
+        card["dragGroup"] := "members"
+        card["dragStyle"] := Panel2CardStyle(member, exists, keyText, "drag")
+        card["item"] := member
+        card["memberPath"] := path
+        grid["tiles"].Push(card)
         if (rows > shownRows)
             card["scroll"] := "members"
     }
@@ -1297,6 +1667,63 @@ Panel2GroupPopup(group, *) {
         ModernPanelAddScrollRegion(pop, "members", pop["page"], pad, top - 4, w - pad, bottom + 4, top + rows * (tileH + gap) - gap + 4)
     height := bottom + pad + 4
     Panel2PopupShow(pop, w, height, Panel2GroupPopupX(w), Panel2GroupPopupY(height))
+}
+
+; 集合里拖动松手：卡片落回格子，按新顺序保存成员。前 4 个成员顺序变了时只原地换掉主面板上那张集合卡片的
+; 2×2 图标，不重建面板（Panel2Build 会关掉方框，重建再重开会闪一下）。
+Panel2OnMemberDragEnd(group, pop, element) {
+    grid := pop["grids"]["members"]
+    order := []
+    for index, tile in grid["tiles"] {
+        slot := Panel2SlotPosition(grid, index)
+        tile["tx"] := slot[1], tile["ty"] := slot[2]
+        order.Push(tile["memberPath"])
+    }
+    ModernPanelAnimate(pop)
+    items := Panel2LoadShortcuts()
+    groupIndex := Panel2IndexOf(items, group)
+    if !groupIndex
+        return
+    members := items[groupIndex]["members"]
+    if (members.Length != order.Length)
+        return
+    changed := false, iconChanged := false
+    for i, path in order
+        if (members[i] != path) {
+            changed := true
+            if (i <= 4)
+                iconChanged := true
+        }
+    if !changed
+        return
+    items[groupIndex]["members"] := order
+    Panel2SaveShortcuts(items)
+    if iconChanged
+        Panel2UpdateGroupTile(items[groupIndex])
+}
+
+; 原地刷新主面板上某个集合卡片的样式（成员图标、项数），保持当前选中 / 悬停状态，只重画不重建。
+Panel2UpdateGroupTile(group) {
+    global AutomationPanel2Ui, CustomHotkeyBindings
+    ui := AutomationPanel2Ui
+    if !IsObject(ui)
+        return
+    for tile in ui["shortcutTiles"] {
+        if (tile["item"]["path"] != group["path"])
+            continue
+        hotkeyId := Panel2ShortcutHotkeyId(group)
+        keyText := CustomHotkeyBindings.Has(hotkeyId) ? CustomHotkeyDisplay(CustomHotkeyBindings[hotkeyId]) : ""
+        wasSelected := ModernPanelSame(tile["style"], tile["selectedStyle"])
+        exists := Panel2ShortcutExists(group)
+        tile["item"] := group
+        tile["normalStyle"] := Panel2CardStyle(group, exists, keyText, "normal")
+        tile["selectedStyle"] := Panel2CardStyle(group, exists, keyText, "selected")
+        tile["hover"] := Panel2CardStyle(group, exists, keyText, "hover")
+        tile["dragStyle"] := Panel2CardStyle(group, exists, keyText, "drag")
+        tile["style"] := wasSelected ? tile["selectedStyle"] : tile["normalStyle"]
+        ModernPanelInvalidate(ui)
+        return
+    }
 }
 
 ; 集合方框放在 2号面板内容区正中（屏幕坐标）。
@@ -1312,13 +1739,20 @@ Panel2GroupPopupY(height) {
     return clientY + Round(Max(24, 330 - height / 2) * A_ScreenDPI / 96)
 }
 
-; 集合成员的右键菜单：打开、打开所在位置、移出集合。关掉后不影响清单，移出后重新展开集合。
+; 集合成员菜单叠在原集合上，关闭菜单时保留集合窗口和滚动位置。
 Panel2MemberMenu(group, path, *) {
-    Panel2PopupClose()
+    global Panel2Popup
+    if (IsObject(Panel2Popup) && Panel2Popup.Has("parentPopup"))
+        Panel2PopupClose(false)
+    if !(IsObject(Panel2Popup) && Panel2Popup.Has("groupPath") && Panel2Popup["groupPath"] = group["path"])
+        Panel2GroupPopup(group)
+    if !IsObject(Panel2Popup)
+        return
+    parent := Panel2Popup
     colors := ModernPanelColors()
     member := Panel2MemberItem(path)
     exists := Panel2ShortcutExists(member)
-    pop := Panel2PopupNew()
+    pop := Panel2PopupNew(parent)
     w := 262, pad := 8, y := pad
     info := Panel2CardStyle(member, exists, "", "normal")
     info["shadow"] := 0, info["radius"] := 10, info["padding"] := 12, info["imageSize"] := 26
@@ -1329,7 +1763,11 @@ Panel2MemberMenu(group, path, *) {
     y += 34
     Panel2PopupItem(pop, pad, y, w - pad * 2, Map("text", "打开所在位置", "icon", Chr(0xE838), "action", () => Panel2RevealShortcut(member), "enabled", exists))
     y += 34
-    Panel2PopupItem(pop, pad, y, w - pad * 2, Map("text", "返回集合", "icon", Chr(0xE72B), "action", () => Panel2GroupPopup(group)))
+    if (member["type"] = "folder" && Panel2StyleIsFolder(path)) {
+        Panel2PopupItem(pop, pad, y, w - pad * 2, Map("text", "复制构建提示词", "icon", Chr(0xE8C8), "action", Panel2StyleShortcutPrompt.Bind(member)))
+        y += 34
+    }
+    Panel2PopupItem(pop, pad, y, w - pad * 2, Map("text", "返回集合", "icon", Chr(0xE72B), "action", () => 0))
     y += 34
     Panel2PopupSeparator(pop, w, &y)
     Panel2PopupItem(pop, pad, y, w - pad * 2, Map("text", "移出集合（放回列表）", "icon", Chr(0xE8F0)
@@ -1339,12 +1777,21 @@ Panel2MemberMenu(group, path, *) {
 }
 
 ; “移入集合…”：列出同一页的集合，外加“新建集合…”。
+; item 可以是一个条目，也可以是 Ctrl 多选得到的条目数组（同类型）。
 Panel2MoveToGroupMenu(item) {
     Panel2PopupClose()
     colors := ModernPanelColors()
     pop := Panel2PopupNew()
     w := 240, pad := 8, y := pad
-    ModernPanelLabelAt(pop, pad + 12, y, w - 40, 28, "把“" . item["name"] . "”移入", ModernPanelTextStyle(colors["secondary"], 9))
+    if (Type(item) = "Array") {
+        list := item
+        item := list[1]
+        caption := "把选中的 " . list.Length . " 项移入"
+    } else {
+        list := item
+        caption := "把“" . item["name"] . "”移入"
+    }
+    ModernPanelLabelAt(pop, pad + 12, y, w - 40, 28, caption, ModernPanelTextStyle(colors["secondary"], 9))
     y += 30
     for current in Panel2LoadShortcuts() {
         if !(Panel2IsGroup(current) && current["type"] = item["type"])
@@ -1356,17 +1803,18 @@ Panel2MoveToGroupMenu(item) {
         hover := style.Clone()
         hover["fill"] := colors["tileHover"]
         ModernPanelAddElement(pop, pad, y, w - pad * 2, 36, current["name"], style, hover
-            , Panel2PopupAction(Panel2MoveIntoGroup.Bind(item, current)))
+            , Panel2PopupAction(Panel2MoveIntoGroup.Bind(list, current)))
         y += 38
     }
     Panel2PopupSeparator(pop, w, &y)
-    Panel2PopupItem(pop, pad, y, w - pad * 2, Map("text", "新建集合…", "icon", Chr(0xE710), "action", Panel2NewGroup.Bind(item["type"], item), "bold", true))
+    Panel2PopupItem(pop, pad, y, w - pad * 2, Map("text", "新建集合…", "icon", Chr(0xE710), "action", Panel2NewGroup.Bind(item["type"], list), "bold", true))
     y += 34
     position := IsObject(Panel2PopupLastPos) ? Panel2PopupLastPos : ["", ""]
     Panel2PopupShow(pop, w, y + pad, position[1], position[2])
 }
 
 ; 新建集合：firstItem 不为空时把它作为第一个成员，集合放在它原来的位置。
+; firstItem 也可以是条目数组（Ctrl 多选）：全部按列表顺序成为成员，集合放在其中最靠前那项的位置。
 Panel2NewGroup(kind, firstItem := "", *) {
     global AutomationPanel2Gui
     try AutomationPanel2Gui.Opt("+OwnDialogs")
@@ -1377,31 +1825,41 @@ Panel2NewGroup(kind, firstItem := "", *) {
     items := Panel2LoadShortcuts()
     group := Map("type", kind, "name", name, "path", "group:" . Format("{:x}{:04x}", DateDiff(A_NowUTC, "19700101", "Seconds"), Random(0, 0xFFFF))
         , "members", [])
-    index := IsObject(firstItem) ? Panel2IndexOf(items, firstItem) : 0
-    if index {
-        group["members"].Push(items[index]["path"])
+    moving := IsObject(firstItem) ? Panel2ResolveItems(items, firstItem) : []
+    if moving.Length {
+        index := Panel2IndexOf(items, moving[1])
+        for current in moving
+            group["members"].Push(current["path"])
         items[index] := group
+        for current in moving
+            if (i := Panel2IndexOf(items, current))
+                items.RemoveAt(i)
     } else {
         items.Push(group)
     }
     Panel2SaveShortcuts(items)
     Panel2Build(kind = "folder" ? "folders" : "apps", true)
-    Panel2SetInfo("已新建集合“" . name . "”", "右键其他卡片选“移入集合…”往里放，双击集合展开。")
+    Panel2SetInfo("已新建集合“" . name . "”" . (moving.Length > 1 ? "，放入 " . moving.Length . " 项" : "")
+        , "右键其他卡片选“移入集合…”往里放，单击集合展开。")
 }
 
+; item 可以是一个条目或条目数组；按列表顺序追加到集合成员末尾。
 Panel2MoveIntoGroup(item, group) {
     items := Panel2LoadShortcuts()
-    index := Panel2IndexOf(items, item)
-    if !index
+    moving := Panel2ResolveItems(items, item)
+    if !moving.Length
         return
-    items.RemoveAt(index)
+    for current in moving
+        items.RemoveAt(Panel2IndexOf(items, current))
     groupIndex := Panel2IndexOf(items, group)
     if !groupIndex
         return
-    items[groupIndex]["members"].Push(item["path"])
+    for current in moving
+        items[groupIndex]["members"].Push(current["path"])
     Panel2SaveShortcuts(items)
     Panel2Build(group["type"] = "folder" ? "folders" : "apps", true)
-    Panel2SetInfo("已移入集合“" . group["name"] . "”", "双击集合展开；在展开列表里点 × 可移出。")
+    Panel2SetInfo("已" . (moving.Length > 1 ? "把 " . moving.Length . " 项" : "") . "移入集合“" . items[groupIndex]["name"] . "”"
+        , "单击集合展开；在展开列表里点 × 可移出。")
 }
 
 ; 移出集合：成员放回列表，排在集合后面；然后在原位置重新展开集合，方便连续操作。
@@ -1491,9 +1949,18 @@ Panel2PopupSeparator(pop, w, &y) {
     y += 9
 }
 
-; 点菜单项：先关菜单再执行
+; 点菜单项：只关闭当前层；成员菜单的父集合保持原样。
 Panel2PopupAction(action) {
-    return () => (Panel2PopupClose(), action())
+    return () => (Panel2PopupClose(false), action())
+}
+
+; Escape 事件和定时器共用一次按键，避免按住时连带关闭父集合。
+Panel2PopupEscape() {
+    global Panel2PopupEscapeDown
+    if Panel2PopupEscapeDown
+        return
+    Panel2PopupEscapeDown := true
+    Panel2PopupClose(false)
 }
 
 Panel2PopupIsOpen() {
@@ -1507,35 +1974,56 @@ Panel2AnyMouseDown() {
 
 ; 菜单外新按下鼠标、按 Esc、面板不在前台或已隐藏时关闭菜单。
 Panel2PopupWatch() {
-    global Panel2Popup, Panel2PopupMouseDown, AutomationPanel2Gui
+    global Panel2Popup, Panel2PopupMouseDown, AutomationPanel2Gui, Panel2PopupEscapeDown
     if !IsObject(Panel2Popup)
         return Panel2PopupClose()
     down := Panel2AnyMouseDown()
     pressed := down && !Panel2PopupMouseDown
     Panel2PopupMouseDown := down
-    if GetKeyState("Escape", "P")
-        return Panel2PopupClose()
+    if (GetKeyState("Escape", "P") && !Panel2PopupEscapeDown)
+        return Panel2PopupEscape()
+    if !GetKeyState("Escape", "P")
+        Panel2PopupEscapeDown := false
     if pressed {
         CoordMode("Mouse", "Screen")
         MouseGetPos(, , &win)
+        if (Panel2Popup.Has("parentPopup") && win = Panel2Popup["parentPopup"]["gui"].Hwnd)
+            return Panel2PopupClose(false)
         if (win != Panel2Popup["gui"].Hwnd)
             return Panel2PopupClose()
     }
     panelHwnd := 0
     try panelHwnd := AutomationPanel2Gui.Hwnd
     active := WinExist("A")
-    if (!panelHwnd || !DllCall("IsWindowVisible", "Ptr", panelHwnd) || (active && active != panelHwnd && active != Panel2Popup["gui"].Hwnd))
+    parentHwnd := Panel2Popup.Has("parentPopup") ? Panel2Popup["parentPopup"]["gui"].Hwnd : 0
+    if (!panelHwnd || !DllCall("IsWindowVisible", "Ptr", panelHwnd) || (active && active != panelHwnd && active != Panel2Popup["gui"].Hwnd && active != parentHwnd))
         Panel2PopupClose()
 }
 
-Panel2PopupClose() {
+Panel2PopupClose(all := true) {
     global Panel2Popup, Panel2PopupTimer
+    pop := Panel2Popup
+    if (!all && IsObject(pop) && pop.Has("parentPopup")) {
+        Panel2Popup := pop["parentPopup"]
+        pop.Delete("parentPopup")
+        Panel2PopupDestroy(pop)
+        return
+    }
     if IsObject(Panel2PopupTimer) {
         SetTimer(Panel2PopupTimer, 0)
         Panel2PopupTimer := ""
     }
-    pop := Panel2Popup
     Panel2Popup := ""
+    while IsObject(pop) {
+        parent := pop.Has("parentPopup") ? pop["parentPopup"] : ""
+        if pop.Has("parentPopup")
+            pop.Delete("parentPopup")
+        Panel2PopupDestroy(pop)
+        pop := parent
+    }
+}
+
+Panel2PopupDestroy(pop) {
     if !IsObject(pop)
         return
     hwnd := pop["gui"].Hwnd
@@ -1645,4 +2133,107 @@ Panel2DeleteShortcut(item) {
         CustomHotkeySave("panel2")
     }
     Panel2Build(item["type"] = "folder" ? "folders" : "apps", true)
+}
+
+; Markdown 转 Word / PDF：交给 tools\markdown_convert.py（pandoc 按 GitHub 风格解析；Word 再统一中文字体、表格框线，
+; PDF 先转带样式的 HTML 再用 Edge 打印 A4）。target 为 "docx" 或 "pdf"，输出到源文件同目录同名文件，不修改源文件。
+ConvertSelectedMarkdownFiles(target, *) {
+    isWord := target = "docx"
+    title := isWord ? "Markdown 转 Word" : "Markdown 转 PDF"
+    kind := isWord ? "Word 文档" : "PDF"
+    script := A_ScriptDir . "\..\tools\markdown_convert.py"
+    if !FileExist(script) {
+        MsgBox("找不到 Markdown 转换脚本：`n" . script, title, "Icon!")
+        return
+    }
+    mdFiles := []
+    seenPaths := Map()
+    for _, path in GetSelectedFilePaths() {
+        if DirExist(path)
+            continue
+        SplitPath(path, , , &extension)
+        pathKey := StrLower(path)
+        if (RegExMatch(extension, "i)^(md|markdown|mdown|mkd)$") && !seenPaths.Has(pathKey)) {
+            seenPaths[pathKey] := true
+            mdFiles.Push(path)
+        }
+    }
+    if (mdFiles.Length = 0) {
+        MsgBox("请先在资源管理器或桌面选中至少一个 Markdown 文件（.md、.markdown）。", title, "Icon!")
+        return
+    }
+    SortPathsByFileNameLogical(mdFiles)
+
+    if (mdFiles.Length > 1) {
+        prompt := "当前选区中检测到 " . mdFiles.Length . " 个 Markdown 文件：`n`n"
+            . JoinLines(mdFiles, 8)
+            . "`n`n将逐个转换为同名 " . kind . "，继续吗？"
+        if (MsgBox(prompt, title, "YesNo Icon? Default2") != "Yes")
+            return
+    }
+
+    existingFiles := []
+    outputKeys := Map()
+    for _, path in mdFiles {
+        SplitPath(path, , &dir, , &nameNoExt)
+        outputPath := dir . "\" . nameNoExt . "." . target
+        if outputKeys.Has(StrLower(outputPath)) {
+            MsgBox("多个 Markdown 会生成同一个文件，无法安全批量转换：`n`n" . outputPath
+                . "`n`n请只选其中一个（例如同名的 .md 和 .markdown）。", title, "Icon!")
+            return
+        }
+        outputKeys[StrLower(outputPath)] := true
+        if FileExist(outputPath)
+            existingFiles.Push(outputPath)
+    }
+    if (existingFiles.Length > 0) {
+        prompt := "以下同名" . kind . "已存在，转换后会覆盖：`n`n"
+            . JoinLines(existingFiles, 8)
+            . "`n`n共 " . existingFiles.Length . " 个。是否继续？"
+        if (MsgBox(prompt, title, "YesNo Icon? Default2") != "Yes")
+            return
+    }
+
+    uniqueSuffix := A_NowUTC . "-" . Random(100000, 999999)
+    reportPath := A_Temp . "\markdown-convert-" . uniqueSuffix . ".txt"
+    errPath := A_Temp . "\markdown-convert-" . uniqueSuffix . ".err"
+    commandLine := 'python "' . script . '" --to ' . target . ' --report "' . reportPath . '"'
+    for _, path in mdFiles
+        commandLine .= ' "' . path . '"'
+    ; 经 cmd 收集 stderr：Python 没能写结果时（找不到 python、启动即报错）也能显示原因
+    commandLine := A_ComSpec . ' /c "' . commandLine . ' 2>"' . errPath . '""'
+
+    busy := isWord
+        ? ModernPanelBusyShow("正在把 Markdown 转为 Word", mdFiles.Length . " 个文档 · 用 pandoc 转换，请稍候", Chr(0xE8A5), "blue")
+        : ModernPanelBusyShow("正在把 Markdown 转为 PDF", mdFiles.Length . " 个文档 · 排版后用 Edge 打印，请稍候", Chr(0xEA90), "orange")
+    try {
+        exitCode := RunWait(commandLine, , "Hide")
+        ModernPanelBusyClose(busy)
+        report := FileExist(reportPath) ? FileRead(reportPath, "UTF-8") : ""
+        successList := []
+        failedList := []
+        for _, line in StrSplit(report, "`n", "`r") {
+            parts := StrSplit(line, "`t")
+            if (parts.Length < 3)
+                continue
+            if (parts[1] = "OK")
+                successList.Push(parts[3])
+            else
+                failedList.Push(parts[2] . "`n  " . parts[3])
+        }
+        if (successList.Length + failedList.Length = 0) {
+            errText := FileExist(errPath) ? Trim(FileRead(errPath, "CP0"), " `r`n") : ""
+            ShowConversionError(title, "没有得到转换结果", (errText != "" ? SubStr(errText, -600) . " · " : "")
+                . "需要系统 Python；转 Word 建议安装 pandoc。退出代码：" . exitCode)
+        } else {
+            ShowConversionResult(title, "个 Markdown", successList, failedList)
+        }
+    } catch as err {
+        ModernPanelBusyClose(busy)
+        ShowConversionError(title, "转换时出错", err.Message)
+    } finally {
+        for _, tempFile in [reportPath, errPath]
+            if FileExist(tempFile)
+                try FileDelete(tempFile)
+    }
 }

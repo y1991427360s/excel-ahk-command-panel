@@ -219,6 +219,85 @@ CableSortKeepRow(cable) {
     return cable["rows"][cable["keep"]]
 }
 
+; 型号是面板侧覆盖值，原始 ROW 和图纸校验内容始终保持不变。
+; 返回原文拆出的型号与截面；不能识别截面时不猜测。
+CableSortSplitSpecification(text) {
+    text := Trim(text)
+    if RegExMatch(text, "i)(\d+(?:\.\d+)?\s*[×x*＊]\s*\d+(?:\.\d+)?(?:\s*\+\s*\d+(?:\.\d+)?\s*[×x*＊]\s*\d+(?:\.\d+)?)*)(?:\s*mm[²2]?)?$", &m) {
+        prefix := RTrim(SubStr(text, 1, m.Pos - 1), " `t-－")
+        return Map("model", prefix, "spec", SubStr(text, m.Pos))
+    }
+    return Map("model", "", "spec", "")
+}
+
+CableSortNormalizeModel(model) {
+    if RegExMatch(model, '[`t`r`n,"<>|]')
+        throw Error("电缆型号不能包含换行、制表符、逗号或引号。")
+    model := StrUpper(RTrim(Trim(model), "-－ "))
+    if (model != "" && (!RegExMatch(model, "[A-Z]") || RegExMatch(model, "[×*＊]") || RegExMatch(model, "\d\s*X\s*\d")))
+        throw Error("请输入电缆型号，例如 ZC-KVVP2-22；规格仍使用电缆原有的几乘几。")
+    return model
+}
+
+CableSortModel(cable) {
+    if (cable.Has("model") && cable["model"] != "")
+        return cable["model"]
+    return CableSortSplitSpecification(CableSortCell(CableSortKeepRow(cable), 4))["model"]
+}
+
+CableSortSpecification(cable) {
+    original := CableSortCell(CableSortKeepRow(cable), 4)
+    if (!cable.Has("model") || cable["model"] = "")
+        return original
+    parts := CableSortSplitSpecification(original)
+    if (parts["spec"] = "")
+        throw Error("电缆 " . cable["id"] . " 的规格无法识别：" . original)
+    return cable["model"] . "-" . parts["spec"]
+}
+
+; 先验证全部选中电缆，再统一修改，避免一半成功一半失败；其他行跳过。
+; 空值清除覆盖，恢复读取时的型号及规格。返回实际修改根数。
+CableSortSetModel(cables, model) {
+    model := CableSortNormalizeModel(model), targets := []
+    for cable in cables {
+        if (cable["kind"] = "fixed")
+            continue
+        if (model != "") {
+            for row in cable["rows"]
+                if (CableSortSplitSpecification(CableSortCell(row, 4))["spec"] = "")
+                    throw Error("电缆 " . cable["id"] . " 的规格无法识别：" . CableSortCell(row, 4) . "。本次没有修改任何型号。")
+        }
+        targets.Push(cable)
+    }
+    changed := 0
+    for cable in targets {
+        if ((cable.Has("model") ? cable["model"] : "") != model)
+            cable["model"] := model, changed++
+    }
+    return changed
+}
+
+; 长度独立填写，不把原理号等任意附加列猜成长米数；空值表示尚未填写。
+CableSortNormalizeLength(length) {
+    length := Trim(length . "")
+    if (length = "")
+        return ""
+    if !RegExMatch(length, "^\d+(?:\.\d+)?$")
+        throw Error("电缆长度请输入非负数字（单位：米），或留空。")
+    return length
+}
+
+CableSortSetLength(cables, length) {
+    length := CableSortNormalizeLength(length), changed := 0
+    for cable in cables {
+        if (cable["kind"] = "fixed")
+            continue
+        if ((cable.Has("length") ? cable["length"] : "") != length)
+            cable["length"] := length, changed++
+    }
+    return changed
+}
+
 ; 导出时的起点 / 终点：保留行的第 1 / 3 列；单行电缆对调过（flip）则反过来
 CableSortStartCell(cable) {
     return CableSortCell(CableSortKeepRow(cable), cable.Has("flip") && cable["flip"] ? 3 : 1)
@@ -289,6 +368,7 @@ CableSortQueryMatch(cable, query) {
         if (term = "")
             continue
         t := CableSortNorm(term), ts := CableSortSpecNorm(term), hit := InStr(CableSortNorm(cable["id"]), t)
+            || InStr(CableSortSpecNorm(CableSortSpecification(cable)), ts)
         if !hit
             for row in cable["rows"]
                 if InStr(CableSortNorm(CableSortCell(row, 1)), t) || InStr(CableSortNorm(CableSortCell(row, 3)), t)
@@ -438,7 +518,8 @@ CableSortCandidates(cables, cable) {
 ;   RULE 前缀 编号范围 起点柜 来源
 ;   BUBBLE 气泡号 名称 对应分类框名称（新增的气泡为空） 是否手动调整过顺序（1/0；旧文件没有这一列，按 0 处理即重新按编号排序）
 ;   ITEM 气泡号 条目键（按气泡内顺序）
-;   CABLE 条目键 状态（气泡号 / 0 未分类 / -1 已删除） 起点（规范化） 是否手动指定起点 单行电缆是否对调起终点（旧文件没有第 6 列按 0）
+;   CABLE 条目键 状态（气泡号 / 0 未分类 / -1 已删除） 起点（规范化） 是否手动指定起点 单行电缆是否对调起终点 型号覆盖 长度
+;   旧文件没有对调列按 0，没有型号/长度按空；长度不从原理号等附加列推断。
 ; 条目键：电缆为规范化编号，其他行为规范化内容加出现次序。重新运行 YSDL3（行号变了）也按键对上。
 
 CableSortProgressPath(dwg) {
@@ -462,7 +543,9 @@ CableSortSerializeProgress(job, cables, rules, bubbles) {
     }
     for cable in cables
         text .= "CABLE`t" . cable["key"] . "`t" . cable["bubble"] . "`t"
-            . CableSortNorm(CableSortStartCell(cable)) . "`t" . (cable["manualKeep"] ? 1 : 0) . "`t" . (cable.Has("flip") && cable["flip"] ? 1 : 0) . "`r`n"
+            . CableSortNorm(CableSortStartCell(cable)) . "`t" . (cable["manualKeep"] ? 1 : 0) . "`t" . (cable.Has("flip") && cable["flip"] ? 1 : 0)
+            . "`t" . CableSortTabSafe(cable.Has("model") ? cable["model"] : "")
+            . "`t" . (cable.Has("length") ? cable["length"] : "") . "`r`n"
     return text
 }
 
@@ -493,7 +576,8 @@ CableSortParseProgress(text) {
                             b["keys"].Push(f[3])
             case "CABLE":
                 if (f.Length >= 5)
-                    prog["cables"][f[2]] := [Integer(f[3]), f[4], f[5] = "1", f.Length >= 6 && f[6] = "1"]
+                    prog["cables"][f[2]] := [Integer(f[3]), f[4], f[5] = "1", f.Length >= 6 && f[6] = "1"
+                        , f.Length >= 7 ? CableSortNormalizeModel(f[7]) : "", f.Length >= 8 ? CableSortNormalizeLength(f[8]) : ""]
         }
     }
     if !head
@@ -508,7 +592,7 @@ CableSortApplyProgress(job, cables, prog) {
     byKey := Map()
     for cable in cables {
         byKey[cable["key"]] := cable
-        cable["bubble"] := 0, cable["manualKeep"] := false, cable["flip"] := false
+        cable["bubble"] := 0, cable["manualKeep"] := false, cable["flip"] := false, cable["model"] := "", cable["length"] := ""
     }
     CableSortResolveAll(cables, rules, false)
     restored := 0, missing := 0
@@ -519,6 +603,10 @@ CableSortApplyProgress(job, cables, prog) {
         }
         cable := byKey[key]
         restored++
+        if (v.Length >= 5 && v[5] != "")
+            CableSortSetModel([cable], v[5])
+        if (v.Length >= 6 && v[6] != "")
+            CableSortSetLength([cable], v[6])
         if (v[3] && v[4] && cable["rows"].Length = 1 && cable["kind"] != "fixed") {
             cable["flip"] := true, cable["manualKeep"] := true
             CableSortResolve(cable, rules, true)
@@ -752,6 +840,8 @@ CableSortExportRows(job, bubbles, clean := false) {
         seq := 0, prev := ""
         for cable in bubble["items"] {
             cells := CableSortKeepRow(cable)["cells"].Clone()
+            if (cells.Length >= 4 && cable["kind"] != "fixed")
+                cells[4] := CableSortSpecification(cable)
             if (cable.Has("flip") && cable["flip"] && cells.Length >= 3)
                 t := cells[1], cells[1] := cells[3], cells[3] := t
             fields := []
@@ -788,5 +878,31 @@ CableSortBuildCsvText(job, bubbles) {
     }
     if (out = "")
         throw Error("气泡里没有电缆，没有可保存的内容。")
+    return out
+}
+
+; 标准清册导出使用明确表头和独立长度，不依赖 CAD 附加列的位置。
+CableSortWorkbookCsvText(job, bubbles) {
+    out := "分类,序号,安装单位名称,电缆编号,所用芯数,电缆型号及截面,起点,终点,电缆长度`r`n"
+    count := 0
+    for bubble in bubbles {
+        seq := 0, previous := ""
+        for cable in bubble["items"] {
+            if (cable["kind"] = "fixed")
+                continue
+            row := CableSortKeepRow(cable)
+            start := CableSortDisplay(CableSortStartCell(cable)), end := CableSortDisplay(CableSortEndCell(cable))
+            if (seq = 0 || CableSortNorm(start) != previous)
+                seq++, previous := CableSortNorm(start)
+            fields := [bubble["name"], seq . "", start, cable["id"], CableSortCell(row, 5), CableSortSpecification(cable)
+                , start, end, cable.Has("length") ? CableSortNormalizeLength(cable["length"]) : ""]
+            line := ""
+            for i, value in fields
+                line .= (i > 1 ? "," : "") . CableSortCsvField(value)
+            out .= line . "`r`n", count++
+        }
+    }
+    if !count
+        throw Error("气泡里没有电缆，没有可导出的内容。")
     return out
 }

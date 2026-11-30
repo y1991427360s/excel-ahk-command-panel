@@ -46,7 +46,8 @@ RunPanel2Smoke() {
         P2Assert(InStr(appsText, "常用软件（2）") && InStr(appsText, "打开测试") && InStr(appsText, "第二个软件"), "软件页：" . appsText)
         P2Assert(InStr(P2PageText(AutomationPanel2Ui, "folders"), "常用目录A"), "文件夹页显示条目")
         filesText := P2PageText(AutomationPanel2Ui, "files")
-        P2Assert(InStr(filesText, "MP4 转 GIF") && InStr(filesText, "压缩视频") && InStr(filesText, "HTML 转 PDF"), "2号面板文件处理页：" . filesText)
+        P2Assert(InStr(filesText, "MP4 转 GIF") && InStr(filesText, "压缩视频") && InStr(filesText, "HTML 转 PDF")
+            && InStr(filesText, "Markdown 转 Word") && InStr(filesText, "Markdown 转 PDF"), "2号面板文件处理页：" . filesText)
         P2Assert(InStr(P2PageText(AutomationPanel2Ui, "ime"), "使用语言列表"), "2号面板有默认输入法页")
 
         ; 按住拖动：第一张卡片拖到第二张的位置，松手后顺序保存
@@ -153,6 +154,142 @@ RunPanel2Smoke() {
         search := AutomationPanel2Ui["search"]
         P2Assert(P2Search("") = "打开测试|第二个软件|", "移出的成员排在集合后面：" . P2Search(""))
 
+        ; 集合内拖动排序：把第 2 个成员拖到第 1 格，松手后存档顺序互换；方框不关闭重开，主面板只原地换集合卡片图标
+        pathA := work . "\排序甲.lnk", pathB := work . "\排序乙.lnk"
+        FileAppend("", pathA), FileAppend("", pathB)
+        items := Panel2LoadShortcuts()
+        items.Push(Map("type", "app", "name", "排序集合", "path", "group:smoke2", "members", [pathA, pathB]))
+        Panel2SaveShortcuts(items)
+        Panel2Build("apps", true)
+        sortKey := Map("type", "app", "path", "group:smoke2")
+        Panel2GroupPopup(Panel2FindGroup(sortKey))
+        Sleep(100)
+        grid := Panel2Popup["grids"]["members"]
+        P2Assert(grid["tiles"].Length = 2 && grid["tiles"][2].Has("dragGroup"), "集合成员可拖动")
+        dragged := grid["tiles"][2]
+        slot := Panel2SlotPosition(grid, 1)
+        Panel2Popup["onDragMove"].Call(Panel2Popup, dragged, slot[1] + 10, slot[2] + 10)
+        P2Assert(ModernPanelSame(grid["tiles"][1], dragged), "拖动中让位")
+        popBefore := Panel2Popup, panelBefore := AutomationPanel2Ui
+        Panel2Popup["onDragEnd"].Call(Panel2Popup, dragged)
+        members := Panel2FindGroup(sortKey)["members"]
+        P2Assert(members.Length = 2 && members[1] = pathB && members[2] = pathA, "成员新顺序已保存")
+        P2Assert(Panel2PopupIsOpen() && ModernPanelSame(Panel2Popup, popBefore), "松手后方框不关闭重开")
+        Sleep(500)
+        P2Assert(ModernPanelSame(AutomationPanel2Ui, panelBefore), "拖动后主面板没有重建（不闪）")
+        ; 方框若被关掉，只能是面板失去前台（Panel2PopupWatch 的设计行为），不能是重建造成的
+        P2Assert(Panel2PopupIsOpen() ? ModernPanelSame(Panel2Popup, popBefore) : WinExist("A") != AutomationPanel2Gui.Hwnd
+            , "方框保持原样（或因面板失去前台而关闭）")
+        groupTile := ""
+        for tile in AutomationPanel2Ui["shortcutTiles"]
+            if (tile["item"]["path"] = "group:smoke2")
+                groupTile := tile
+        P2Assert(IsObject(groupTile) && groupTile["style"]["imageGrid"][1] = ModernPanelFileIcon(pathB) && groupTile["item"]["members"][1] = pathB, "集合卡片图标已原地换成新顺序")
+        ; 成员右键菜单叠在集合上；使用真实右键消息，验证窗口身份和滚动位置不变。
+        items := Panel2LoadShortcuts()
+        sortGroup := items[Panel2IndexOf(items, sortKey)]
+        loop 10 {
+            extraPath := work . "\滚动" . A_Index . ".lnk"
+            FileAppend("", extraPath)
+            sortGroup["members"].Push(extraPath)
+        }
+        Panel2SaveShortcuts(items)
+        Panel2GroupPopup(sortGroup)
+        parentPop := Panel2Popup, parentHwnd := parentPop["gui"].Hwnd
+        region := parentPop["scrolls"]["members"]
+        ModernPanelScrollBy(parentPop, region, 68)
+        offsetBefore := region["offset"]
+        memberTile := parentPop["grids"]["members"]["tiles"][3]
+        rightPos := P(memberTile["x"] + 30, memberTile["y"] - offsetBefore + 20)
+        SendMessage(0x205, 0, rightPos, , "ahk_id " . parentHwnd)
+        Sleep(100)
+        P2Assert(Panel2Popup.Has("parentPopup") && ModernPanelSame(Panel2Popup["parentPopup"], parentPop)
+            && DllCall("IsWindowVisible", "Ptr", parentHwnd), "右键后原集合仍可见，菜单叠在集合上")
+        childHwnd := Panel2Popup["gui"].Hwnd
+        Panel2MemberMenu(sortGroup, pathA)
+        P2Assert(!DllCall("IsWindow", "Ptr", childHwnd) && ModernPanelSame(Panel2Popup["parentPopup"], parentPop)
+            && InStr(P2PageText(Panel2Popup, ""), "排序甲"), "切换右键成员只替换子菜单")
+        for element in Panel2Popup["elements"]
+            if (element["text"] = "返回集合") {
+                element["onClick"].Call()
+                break
+            }
+        P2Assert(ModernPanelSame(Panel2Popup, parentPop) && region["offset"] = offsetBefore, "返回集合不重建窗口、不重置滚动")
+        Panel2MemberMenu(sortGroup, pathB)
+        Panel2SearchEscape()
+        Panel2SearchEscape()
+        P2Assert(ModernPanelSame(Panel2Popup, parentPop), "同一次 Esc 重复事件只关闭成员菜单")
+        Panel2PopupWatch()
+        P2Assert(ModernPanelSame(Panel2Popup, parentPop) && region["offset"] = offsetBefore, "菜单关闭后集合继续由定时器管理")
+        Panel2MemberMenu(sortGroup, pathB)
+        childHwnd := Panel2Popup["gui"].Hwnd
+        Panel2PopupClose()
+        P2Assert(!Panel2PopupIsOpen() && !DllCall("IsWindow", "Ptr", childHwnd)
+            && !DllCall("IsWindow", "Ptr", parentHwnd) && !ModernPanelRegistry().Has(parentHwnd)
+            && !ModernPanelRegistry().Has(childHwnd), "关闭全部时两层窗口及画布登记均清理")
+        Panel2GroupPopup(sortGroup)
+        parentHwnd := Panel2Popup["gui"].Hwnd
+        Panel2MemberMenu(sortGroup, pathA)
+        childHwnd := Panel2Popup["gui"].Hwnd
+        AutomationPanel2Gui.Hide()
+        Panel2PopupWatch()
+        P2Assert(!Panel2PopupIsOpen() && !DllCall("IsWindow", "Ptr", childHwnd)
+            && !DllCall("IsWindow", "Ptr", parentHwnd), "隐藏主面板时两层弹窗自动关闭")
+        AutomationPanel2Gui.Show()
+        Panel2PopupClose()
+        items := Panel2LoadShortcuts()
+        items.RemoveAt(Panel2IndexOf(items, sortKey))
+        Panel2SaveShortcuts(items)
+        Panel2Build("apps", true)
+        Sleep(300)
+        search := AutomationPanel2Ui["search"]
+
+        ; Ctrl 多选：先单击甲、再 Ctrl 单击乙 → 两张都选中；右键其中一张出批量菜单；一并移入集合
+        Panel2AddPaths([pathA, pathB])
+        items := Panel2LoadShortcuts()
+        items.Push(Map("type", "app", "name", "批量集合", "path", "group:smoke3", "members", []))
+        Panel2SaveShortcuts(items)
+        Panel2Build("apps", true)
+        Sleep(200)
+        ui := AutomationPanel2Ui
+        tileA := "", tileB := "", tileDir := ""
+        for tile in ui["shortcutTiles"] {
+            if (tile["item"]["path"] = pathA)
+                tileA := tile
+            else if (tile["item"]["path"] = pathB)
+                tileB := tile
+            else if (tile["item"]["type"] = "folder")
+                tileDir := tile
+        }
+        Panel2SelectShortcut(ui, tileA, tileA["item"])
+        Panel2ToggleMulti(ui, tileB, tileB["item"])
+        P2Assert(Panel2MultiItems(ui).Length = 2 && ModernPanelSame(tileA["style"], tileA["selectedStyle"])
+            && ModernPanelSame(tileB["style"], tileB["selectedStyle"]), "Ctrl 多选包含先单击的那张")
+        P2Assert(InStr(ui["infoTitle"]["text"], "已选 2 个软件"), "多选提示：" . ui["infoTitle"]["text"])
+        Panel2ToggleMulti(ui, tileDir, tileDir["item"])
+        P2Assert(Panel2MultiItems(ui).Length = 0 && ModernPanelSame(ui["multi"][1], tileDir), "软件和文件夹不混选")
+        Panel2SelectShortcut(ui, tileA, tileA["item"])
+        Panel2ToggleMulti(ui, tileB, tileB["item"])
+        Panel2ToggleMulti(ui, tileB, tileB["item"])
+        P2Assert(Panel2MultiItems(ui).Length = 0 && ModernPanelSame(ui["selectedTile"], tileA), "再次 Ctrl 单击取消该项")
+        Panel2ToggleMulti(ui, tileB, tileB["item"])
+        Panel2ShortcutMenu(tileB["item"])
+        Sleep(100)
+        P2Assert(Panel2PopupIsOpen() && InStr(P2PageText(Panel2Popup, ""), "已选 2 个软件") && InStr(P2PageText(Panel2Popup, ""), "一并移入集合")
+            , "批量右键菜单：" . (Panel2PopupIsOpen() ? P2PageText(Panel2Popup, "") : "未打开"))
+        P2Assert(Panel2MultiItems(ui).Length = 2, "右键多选中的一张时多选保持")
+        Panel2PopupClose()
+        Panel2MoveIntoGroup(Panel2MultiItems(ui), Map("type", "app", "path", "group:smoke3"))
+        members := Panel2FindGroup(Map("type", "app", "path", "group:smoke3"))["members"]
+        P2Assert(members.Length = 2 && members[1] = pathA && members[2] = pathB, "一并移入集合，按列表顺序")
+        P2Assert(!Panel2IndexOf(Panel2LoadShortcuts(), Map("type", "app", "path", pathA)), "移入后不再单独显示")
+        items := Panel2LoadShortcuts()
+        items.RemoveAt(Panel2IndexOf(items, Map("type", "app", "path", "group:smoke3")))
+        Panel2SaveShortcuts(items)
+        Panel2Build("apps", true)
+        Sleep(300)
+        search := AutomationPanel2Ui["search"]
+
         ; 单击选中显示路径，双击打开（.ahk 由 AutoHotkey 运行，写出标记文件）
         tile := ""
         for element in AutomationPanel2Ui["shortcutTiles"]
@@ -205,7 +342,9 @@ RunPanel2Smoke() {
 
         FileAppend("panel2-smoke 通过`n", "*", "UTF-8")
     } catch as err {
-        FileAppend("panel2-smoke 失败：" . err.Message . "`n", "*", "UTF-8")
+        where := (err.HasOwnProp("Extra") && err.Extra != "" ? "（" . err.Extra . "）" : "")
+            . (err.What != "" && !InStr(err.Message, "P2") ? " @ " . err.What . " 第 " . err.Line . " 行" : "")
+        FileAppend("panel2-smoke 失败：" . err.Message . where . "`n", "*", "UTF-8")
         exitCode := 1
     }
     try DirDelete(work, true)

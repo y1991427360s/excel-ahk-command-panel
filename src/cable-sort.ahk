@@ -1,4 +1,4 @@
-#Requires AutoHotkey v2.0
+﻿#Requires AutoHotkey v2.0
 ; 电缆排序窗口（配合中望 / AutoCAD 2018 的 YSDL3）：YSDL3 把清册各行写进 %TEMP%\AA-YSDL3\job.txt，这里每 0.3 秒检查一次，
 ; 出现新任务就弹出窗口。左：“前缀（+编号范围）→ 起点柜”规则（读本工程规则文件，没有规则的前缀自动推断）；
 ; 中：未分类的电缆（搜索、勾选多选）；右：分类气泡（初始为图上的分类框），放进气泡的电缆只在气泡里显示。
@@ -153,6 +153,7 @@ CableSortOpen(job, showOptions := "w1500 h880", resume := "ask", progressPath :=
     dlg.SetFont("s10 c1F2329 Norm")
     c["newBubble"] := CableSortButton(dlg, "x0 y0 w136 h34", "＋ 新增分类气泡")
     c["reclass"] := CableSortButton(dlg, "x0 y0 w172 h34", "全部按规则重新分类")
+    c["models"] := CableSortButton(dlg, "x0 y0 w112 h34", "型号 / 长度")
     for key in ["divHead", "divSum", "divFoot", "ruleSep", "midSep"]
         c[key] := dlg.AddText("x0 y0 w10 h1 BackgroundECEEF1")
     for key in ["divL", "divM"]
@@ -202,7 +203,7 @@ CableSortOpen(job, showOptions := "w1500 h880", resume := "ask", progressPath :=
     DllCall("SendMessage", "Ptr", c["search"].Hwnd, "UInt", 0x1501, "Ptr", 1, "WStr", "搜索编号、柜名或规格，空格分隔多个词…")  ; EM_SETCUEBANNER
     c["searchFrame"] := CableSortFrameEdit(dlg, c["search"], Chr(0xE721))
     c["mid"] := dlg.AddListView("x0 y0 w480 h420 Checked NoSort NoSortHdr -E0x200 +0x4000000"
-        , ["编号", "起点（保留端）", "终点", "规格", "状态"])
+        , ["编号", "起点（保留端）", "终点", "型号及规格", "状态"])
     CableSortStyleLv(c["mid"], 28)
     c["moveTo"] := CableSortButton(dlg, "x0 y0 w100 h30", "移到分类 ▸")
     c["swap"] := CableSortButton(dlg, "x0 y0 w100 h30", "对调起终点")
@@ -257,6 +258,7 @@ CableSortOpen(job, showOptions := "w1500 h880", resume := "ask", progressPath :=
     c["redoBtn"] := CableSortButton(dlg, "x0 y0 w84 h34", "↷ 重做")
     c["preview"] := CableSortButton(dlg, "x0 y0 w84 h34", "预览")   ; 2026-11-11 用户要求：先看导出后的样子
     c["apply"] := CableSortButton(dlg, "x0 y0 w120 h34", "导出 CSV", "primary")   ; 经中望 CAD 写 CSV；2026-11-11 用户要求去掉括号里的“中望 CAD”
+    c["xlsx"] := CableSortButton(dlg, "x0 y0 w128 h34", "导出 Excel…", "primary")
     c["close"] := CableSortButton(dlg, "x0 y0 w84 h34", "关闭")
 
     c["rules"].ModifyCol(1, 56), c["rules"].ModifyCol(2, 40), c["rules"].ModifyCol(3, 120)
@@ -282,6 +284,8 @@ CableSortOpen(job, showOptions := "w1500 h880", resume := "ask", progressPath :=
     c["gsearch"].OnEvent("Change", (*) => SetTimer(st["gsTimer"], -120))   ; 停顿 0.12 秒再筛，快速连打不丢字
     c["gclear"].OnEvent("Click", (*) => CableSortGlobalSearch(st, true))
     c["reclass"].OnEvent("Click", (*) => CableSortReclassAll(st))
+    c["models"].OnEvent("Click", (*) => CableSortEditCableData(st))
+    c["xlsx"].OnEvent("Click", (*) => CableSortSaveWorkbook(st))
     c["apply"].OnEvent("Click", (*) => CableSortApply(st))
     c["preview"].OnEvent("Click", (*) => CableSortPreview(st))
     c["undoBtn"].OnEvent("Click", (*) => CableSortUndo(st, "undo"))
@@ -308,8 +312,7 @@ CableSortOpen(job, showOptions := "w1500 h880", resume := "ask", progressPath :=
         resumeMsg := "注意：CSV 里有 " . job["dupCount"] . " 行编号重复（可能是几次导出追加在同一个文件里），已各自保留。" . resumeMsg
     c["status"].Value := resumeMsg
     CableSortSetDetail(st, "点一下任意电缆，这里显示它的起点和终点", false)
-    if isCsv
-        c["apply"].Text := "另存 CSV…"
+    CableSortUpdateExportButton(st)
     dlg.Show(showOptions)
 }
 
@@ -385,6 +388,9 @@ CableSortClose(*) {
         SetTimer(st["saveTimer"], 0)
     CableSortSaveProgress(st)
     CableSortPopupClose(st)
+    for key in ["modelGui", "exportGui", "previewGui"]
+        if (st.Has(key) && IsObject(st[key]))
+            try st[key].Destroy()
     for id, z in st["zooms"].Clone()
         try z["gui"].Destroy()
     st["zooms"] := Map()
@@ -405,7 +411,8 @@ CableSortLayout(st, minMax, w, h) {
     c["newBubble"].GetPos(, , &nw)
     c["reclass"].Move(w - pad - rw, (headH - bh) // 2)
     c["newBubble"].Move(w - pad - rw - 10 - nw, (headH - bh) // 2)
-    gw := Max(240, Min(740, w - pad * 2 - rw - nw - 40))
+    c["models"].Move(w - pad - rw - 10 - nw - 10 - 112, (headH - bh) // 2)
+    gw := Max(240, Min(740, w - pad * 2 - rw - nw - 162))
     CableSortPlaceFramed(c["gframe"], c["gsearch"], pad, 12, gw, 36, 32)
     c["gclear"].Move(pad + gw - 28, 12 + (36 - 18) // 2)
     c["divHead"].Move(0, headH, w, 1)
@@ -421,7 +428,7 @@ CableSortLayout(st, minMax, w, h) {
     c["close"].GetPos(, , , &bh)
     by := fy + (footH - bh) // 2
     x := w - pad
-    for key in ["close", "apply", "preview", "redoBtn", "undoBtn"] {
+    for key in ["close", "xlsx", "apply", "preview", "redoBtn", "undoBtn"] {
         c[key].GetPos(, , &kw)
         x -= kw
         c[key].Move(x, by)
@@ -483,11 +490,12 @@ CableSortLayout(st, minMax, w, h) {
     c["midSep"].Move(mx, b1 - 12, mw, 1)
     lt := colTop + 52 + 34 + 10, lh := b1 - 24 - lt
     c["mid"].Move(mx - 4, lt, mw + 4, lh)
-    ; 列宽按列表宽度分：编号、规格固定，“状态”约 1/3，其余平分给起点、终点（扣掉竖向滚动条，不出横向滚动条）
-    rest := mw - SysGet(2) - 4 - 96 - 52
-    endW := Max(64, (rest - Max(110, rest // 3)) // 2)
-    c["mid"].ModifyCol(1, 96), c["mid"].ModifyCol(2, endW), c["mid"].ModifyCol(3, endW), c["mid"].ModifyCol(4, 52)
-    c["mid"].ModifyCol(5, Max(60, rest - endW * 2))
+    ; 预留滚动条和边框，窄窗口优先保留规格与状态，列宽总和不超过列表。
+    available := mw + 4 - SysGet(2) - 6
+    specW := Min(180, Round(available * 0.35)), statusW := 64, numberW := 84
+    endW := (available - numberW - specW - statusW) // 2
+    c["mid"].ModifyCol(1, numberW), c["mid"].ModifyCol(2, endW), c["mid"].ModifyCol(3, endW), c["mid"].ModifyCol(4, specW)
+    c["mid"].ModifyCol(5, statusW)
     ; 列表空了时的提示，放在列表中间偏上
     ey := lt + Max(44, lh // 2 - 90)
     c["emptyPic"].Move(mx + (mw - 56) // 2, ey, 56, 56)
@@ -504,12 +512,12 @@ CableSortLayout(st, minMax, w, h) {
     DllCall("RedrawWindow", "Ptr", st["gui"].Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x85)   ; INVALIDATE | ERASE | ALLCHILDREN
 }
 
-; 气泡按网格排：不超过 4 个时 2 列，更多时宽度够就 3 列
+; 气泡按可用宽度排，每列至少约 420，窄窗口改为单列以显示型号。
 CableSortLayoutBubbles(st) {
     if !st.Has("bubArea")
         return
     area := st["bubArea"], n := st["bubbles"].Length
-    cols := n <= 4 ? 2 : (area[3] >= 900 ? 3 : 2)
+    cols := Min(n <= 4 ? 2 : 3, Max(1, (area[3] + 14) // 434))
     cols := Max(1, Min(cols, n))
     rows := Max(1, Ceil(n / cols))
     gap := 14
@@ -534,7 +542,10 @@ CableSortLayoutBubbles(st) {
         s["foot"].Move(x + 16, y + ch - 27, cw - 32, 18)
         s["lv"].Move(x + 10, y + 60, cw - 20, Max(30, ch - 60 - 42))
         ; 列宽按客户区算（扣掉竖向滚动条），不出现横向滚动条
-        s["lv"].ModifyCol(3, Max(60, cw - 20 - 36 - 100 - 72 - SysGet(2) - 6))
+        available := cw - 20 - SysGet(2) - 6
+        specW := Min(205, Round(available * 0.46)), numberW := Min(90, Round(available * 0.23))
+        s["lv"].ModifyCol(1, 36), s["lv"].ModifyCol(2, numberW), s["lv"].ModifyCol(4, specW)
+        s["lv"].ModifyCol(3, available - 36 - numberW - specW)
         for key in ["back", "title", "sub", "foot", "lv", "zoomBtn"]
             s[key].Visible := true
         s["search"].Visible := false, s["sclear"].Visible := false
@@ -715,7 +726,7 @@ CableSortFillMid(st, keepChecked := true) {
     for cable in rows {
         row := CableSortKeepRow(cable)
         lv.Add(checked.Has(cable["key"]) ? "Check" : "", cable["id"], CableSortDisplay(CableSortStartCell(cable))
-            , CableSortDisplay(CableSortEndCell(cable)), CableSortCell(row, 4), CableSortStatusText(st, cable))
+            , CableSortDisplay(CableSortEndCell(cable)), CableSortSpecification(cable), CableSortStatusText(st, cable))
         colors.Push(CableSortStatusColor(cable))
     }
     st["midRows"] := rows, st["midColors"] := colors, st["lastCheck"] := 0
@@ -782,9 +793,9 @@ CableSortFillItemsLv(v, bubble, rows, wide, bg, select := "") {
     for cable in rows {
         row := CableSortKeepRow(cable)
         if wide
-            lv.Add(, pos[cable["key"]], cable["id"], CableSortDisplay(CableSortStartCell(cable)), CableSortDisplay(CableSortEndCell(cable)), CableSortCell(row, 4))
+            lv.Add(, pos[cable["key"]], cable["id"], CableSortDisplay(CableSortStartCell(cable)), CableSortDisplay(CableSortEndCell(cable)), CableSortSpecification(cable))
         else
-            lv.Add(, pos[cable["key"]], cable["id"], CableSortDisplay(CableSortStartCell(cable)) . " → " . CableSortDisplay(CableSortEndCell(cable)), CableSortCell(row, 4))
+            lv.Add(, pos[cable["key"]], cable["id"], CableSortDisplay(CableSortStartCell(cable)) . " → " . CableSortDisplay(CableSortEndCell(cable)), CableSortSpecification(cable))
         colors.Push(CableSortBubbleColor(cable))
     }
     v["rows"] := rows, v["colors"] := colors
@@ -852,6 +863,7 @@ CableSortRefreshBubbles(st) {
 }
 
 CableSortUpdateSummary(st) {
+    CableSortUpdateExportButton(st)
     job := st["job"], counts := Map(), un := 0, deleted := 0
     for cable in st["cables"] {
         counts[cable["status"]] := (counts.Has(cable["status"]) ? counts[cable["status"]] : 0) + 1
@@ -1212,7 +1224,7 @@ CableSortContextMenu(st, ctrl, item) {
 CableSortBubbleMenu(st, i, view := "", expand := false) {
     picked := CableSortViewPicked(IsObject(view) ? view : st["slots"][i])
     k := picked.Length
-    e := [CableSortFlipEntry(st, picked), Map("kind", "sep")]
+    e := [CableSortFlipEntry(st, picked), CableSortModelEntry(st, picked), Map("kind", "sep")]
     CableSortMoveEntries(st, e, picked, i, expand, (*) => CableSortBubbleMenu(st, i, view, !expand))
     e.Push(Map("text", "只把所选按编号排序（" . k . " 根）", "icon", Chr(0xE8CB), "enabled", k >= 2, "action", () => CableSortSortPicked(st, i, picked)))
     e.Push(Map("text", "删除所选电缆（" . k . "，不导出）", "icon", Chr(0xE74D), "kind", "danger", "enabled", k > 0, "action", () => CableSortDelete(st, picked)))
@@ -1272,7 +1284,7 @@ CableSortResortBubble(st, i) {
 ; 未分类列表的右键菜单（“移到分类 ▸”按钮也用它）：对调起终点、移到各气泡、删除
 CableSortMidMenu(st, expand := false) {
     picked := CableSortMidPicked(st), k := picked.Length
-    e := [CableSortFlipEntry(st, picked), Map("kind", "sep")]
+    e := [CableSortFlipEntry(st, picked), CableSortModelEntry(st, picked), Map("kind", "sep")]
     CableSortMoveEntries(st, e, picked, 0, expand, (*) => CableSortMidMenu(st, !expand))
     e.Push(Map("kind", "sep"))
     e.Push(Map("text", "删除所选电缆（" . k . "，不导出）", "icon", Chr(0xE74D), "kind", "danger", "enabled", k > 0, "action", () => CableSortDelete(st, picked)))
@@ -1549,7 +1561,7 @@ CableSortTrashWindow(st) {
         for cable in st["cables"]
             if (cable["bubble"] = -1) {
                 row := CableSortKeepRow(cable)
-                lv.Add(, cable["id"], CableSortDisplay(CableSortStartCell(cable)), CableSortDisplay(CableSortEndCell(cable)), CableSortCell(row, 4))
+                lv.Add(, cable["id"], CableSortDisplay(CableSortStartCell(cable)), CableSortDisplay(CableSortEndCell(cable)), CableSortSpecification(cable))
                 rows.Push(cable)
             }
         lv.ModifyCol(1, 110), lv.ModifyCol(2, 200), lv.ModifyCol(3, 200), lv.ModifyCol(4, "AutoHdr")
@@ -1597,7 +1609,8 @@ CableSortSnapshot(st, label) {
     }
     cables := []
     for cable in st["cables"]
-        cables.Push([cable["bubble"], cable["keep"], cable["manualKeep"], cable.Has("flip") && cable["flip"]])
+        cables.Push([cable["bubble"], cable["keep"], cable["manualKeep"], cable.Has("flip") && cable["flip"]
+            , cable.Has("model") ? cable["model"] : "", cable.Has("length") ? cable["length"] : ""])
     return Map("label", label, "rules", rules, "bubbles", bubbles, "cables", cables, "nextId", st["nextId"])
 }
 
@@ -1608,6 +1621,7 @@ CableSortRestore(st, snap) {
     for i, cable in st["cables"] {
         v := snap["cables"][i]
         cable["bubble"] := v[1], cable["keep"] := v[2], cable["manualKeep"] := v[3], cable["flip"] := v[4]
+        cable["model"] := v.Length >= 5 ? v[5] : "", cable["length"] := v.Length >= 6 ? v[6] : ""
     }
     st["bubbles"] := []
     for b in snap["bubbles"] {
@@ -1621,6 +1635,7 @@ CableSortRestore(st, snap) {
     CableSortFillRules(st)
     CableSortRefreshBubbles(st)
     CableSortFillMid(st, false)
+    CableSortUpdateExportButton(st)
 }
 
 ; 修改前调用：记下当前状态（snap 为事先拍好的快照），清空重做
@@ -1844,9 +1859,229 @@ CableSortRuleEdit(st, action) {
 
 ; ---------- 导出 ----------
 
+CableSortModelEntry(st, picked) {
+    return Map("text", "设置电缆型号 / 长度…", "icon", Chr(0xE70F), "enabled", picked.Length > 0
+        , "action", () => CableSortEditCableData(st, picked))
+}
+
+; 可从顶栏按分类批量处理，也可在任意电缆列表右键只处理所选。
+CableSortEditCableData(st, picked := "") {
+    if (st.Has("modelGui") && IsObject(st["modelGui"]))
+        try st["modelGui"].Destroy()
+    groups := [], names := []
+    if IsObject(picked)
+        groups.Push(picked), names.Push("当前所选电缆（" . picked.Length . " 项）")
+    exported := [], unclassified := []
+    for bubble in st["bubbles"]
+        for cable in bubble["items"]
+            if (cable["kind"] != "fixed")
+                exported.Push(cable)
+    groups.Push(exported), names.Push("导出的全部电缆（" . exported.Length . " 根）")
+    for cable in st["cables"]
+        if (cable["bubble"] = 0 && cable["kind"] != "fixed")
+            unclassified.Push(cable)
+    groups.Push(unclassified), names.Push("未分类电缆（" . unclassified.Length . " 根）")
+    for bubble in st["bubbles"]
+        groups.Push(bubble["items"]), names.Push("分类：" . bubble["name"])
+    g := Gui("+Owner" . st["gui"].Hwnd, "电缆型号与长度")
+    st["modelGui"] := g
+    g.BackColor := "FFFFFF"
+    g.SetFont("s10 c1F2329", "Microsoft YaHei UI")
+    g.AddText("x20 y18 w480 h24", "选择应用范围")
+    scope := g.AddDropDownList("x20 y46 w480 Choose1", names)
+    useModel := g.AddCheckbox("x20 y88 w480 Checked", "设置电缆型号（保留原来的芯数和截面）")
+    model := g.AddComboBox("x20 y120 w480", ["ZC-KVVP2-22-", "ZC-YJV22-"])
+    initial := IsObject(picked) && picked.Length ? CableSortModel(picked[1]) : "ZC-KVVP2-22-"
+    model.Text := initial
+    g.SetFont("s9 c6B7280")
+    g.AddText("x20 y155 w480 h38", "可输入其他型号；留空恢复原始内容。重复应用不会叠加型号。")
+    g.SetFont("s10 c1F2329")
+    useLength := g.AddCheckbox("x20 y200 w480", "同时设置长度（米，可留空，导出后再填写）")
+    length := g.AddEdit("x20 y232 w480 h28")
+    if (IsObject(picked) && picked.Length && picked[1].Has("length"))
+        length.Value := picked[1]["length"]
+    g.SetFont("s9 c6B7280")
+    g.AddText("x20 y274 w480 h38", "批量长度会给范围内每根电缆设置相同数值。未勾选的项目保持原值。")
+    save := CableSortButton(g, "x282 y328 w118 h34", "应用", "primary")
+    cancel := CableSortButton(g, "x410 y328 w90 h34", "取消")
+    save.OnEvent("Click", (*) => CableSortApplyCableDataDialog(st, g, groups[scope.Value], useModel.Value, model.Text, useLength.Value, length.Value))
+    cancel.OnEvent("Click", (*) => g.Destroy())
+    g.OnEvent("Escape", (*) => g.Destroy())
+    g.Show("w520 h382")
+}
+
+CableSortApplyCableDataDialog(st, g, picked, useModel, model, useLength, length) {
+    try {
+        count := CableSortApplyCableData(st, picked, useModel, model, useLength, length)
+        st["ctl"]["status"].Value := "已更新 " . count . " 根电缆；型号和长度随进度保存，可用 Ctrl+Z 撤销。"
+        g.Destroy()
+    } catch as e {
+        MsgBox(e.Message, "电缆型号与长度", "Icon! Owner" . g.Hwnd)
+    }
+}
+
+CableSortApplyCableData(st, picked, useModel, model, useLength := false, length := "") {
+    if (!useModel && !useLength)
+        throw Error("请至少勾选一项需要修改的内容。")
+    model := useModel ? CableSortNormalizeModel(model) : ""
+    length := useLength ? CableSortNormalizeLength(length) : ""
+    actual := [], copies := []
+    for cable in picked
+        if (cable["kind"] != "fixed" && cable["bubble"] >= 0)
+            actual.Push(cable), copies.Push(cable.Clone())
+    if !actual.Length
+        throw Error("选择范围里没有可修改的电缆。")
+    ; 整批验证完成才记撤销并更新，错误不会留下半批修改。
+    if useModel
+        CableSortSetModel(copies, model)
+    if useLength
+        CableSortSetLength(copies, length)
+    CableSortPushUndo(st, "设置电缆型号 / 长度")
+    for i, cable in actual {
+        if useModel
+            cable["model"] := copies[i].Has("model") ? copies[i]["model"] : ""
+        if useLength
+            cable["length"] := copies[i].Has("length") ? copies[i]["length"] : ""
+    }
+    CableSortFillMid(st, false)
+    CableSortRefreshBubbles(st)
+    CableSortUpdateExportButton(st)
+    return actual.Length
+}
+
+CableSortHasModelOverrides(st) {
+    for cable in st["cables"]
+        if (cable["bubble"] > 0 && cable.Has("model") && cable["model"] != "")
+            return true
+    return false
+}
+
+CableSortUpdateExportButton(st) {
+    st["ctl"]["apply"].Text := CableSortIsCsv(st) || CableSortHasModelOverrides(st) ? "另存 CSV…" : "导出 CSV"
+    st["ctl"]["apply"].Redraw()
+}
+
+CableSortWorkbookToolCommand() {
+    script := A_ScriptDir . "\..\tools\cable_workbook_export.py"
+    if !FileExist(script)
+        throw Error("找不到电缆清册导出工具：" . script)
+    return 'python "' . script . '"'
+}
+
+CableSortWorkbookTemplate() {
+    return EnvGet("LOCALAPPDATA") . "\AutoHotkeyPanel\templates\cable-ledger.xlsx"
+}
+
+CableSortChooseWorkbookTemplate(g, ctrl) {
+    g.Opt("+OwnDialogs")
+    path := FileSelect(1, , "选择电缆清册格式模板", "Excel 工作簿 (*.xlsx)")
+    if (path != "")
+        ctrl.Value := path
+}
+
+CableSortSaveWorkbook(st) {
+    if (st.Has("exportGui") && IsObject(st["exportGui"]))
+        try st["exportGui"].Destroy()
+    SplitPath(st["job"]["dwg"], , , , &name)
+    g := Gui("+Owner" . st["gui"].Hwnd, "导出 Excel 电缆清册")
+    st["exportGui"] := g
+    g.BackColor := "FFFFFF"
+    g.SetFont("s10 c1F2329", "Microsoft YaHei UI")
+    g.AddText("x20 y18 w520 h24", "格式模板")
+    path := CableSortWorkbookTemplate()
+    template := g.AddEdit("x20 y48 w410 h28 ReadOnly", FileExist(path) ? path : "")
+    browse := CableSortButton(g, "x440 y46 w100 h32", "选择模板…")
+    g.AddText("x20 y96 w520 h24", "项目名称（用于汇总表标题和清册页眉）")
+    project := g.AddEdit("x20 y126 w520 h28", st.Has("projectName") ? st["projectName"] : name)
+    g.SetFont("s9 c6B7280")
+    g.AddText("x20 y172 w520 h58", "保留模板中的封面及说明、签名页；按当前分类和顺序更新汇总表、电缆清册。长度可留空，补齐后汇总自动计算。模板会记在本机，下次直接使用。")
+    go := CableSortButton(g, "x304 y248 w132 h34", "导出 Excel…", "primary")
+    cancel := CableSortButton(g, "x446 y248 w94 h34", "取消")
+    browse.OnEvent("Click", (*) => CableSortChooseWorkbookTemplate(g, template))
+    go.OnEvent("Click", (*) => CableSortWorkbookDialogExport(st, g, go, template.Value, project.Value))
+    cancel.OnEvent("Click", (*) => g.Destroy())
+    g.OnEvent("Escape", (*) => g.Destroy())
+    g.Show("w560 h302")
+}
+
+CableSortWorkbookDialogExport(st, g, button, template, project) {
+    owner := " Owner" . g.Hwnd
+    if !FileExist(template) {
+        MsgBox("请先选择 Excel 清册格式模板。", "导出 Excel", "Icon!" . owner)
+        return
+    }
+    if (Trim(project) = "" || RegExMatch(project, '["\r\n]')) {
+        MsgBox("请填写项目名称，名称不能包含双引号或换行。", "导出 Excel", "Icon!" . owner)
+        return
+    }
+    un := 0
+    for cable in st["cables"]
+        un += cable["bubble"] = 0
+    if (un && MsgBox("还有 " . un . " 项未分类，不会导出。继续？", "导出 Excel", "YesNo Icon!" . owner) != "Yes")
+        return
+    g.Opt("+OwnDialogs")
+    SplitPath(st["job"]["dwg"], , &dir, , &name)
+    output := FileSelect("S16", dir . "\" . name . "-二次电缆清册.xlsx", "导出 Excel 电缆清册", "Excel 工作簿 (*.xlsx)")
+    if (output = "")
+        return
+    if !RegExMatch(output, "i)\.xlsx$") {
+        output .= ".xlsx"
+        if (FileExist(output) && MsgBox("文件已存在，是否覆盖？`n" . output, "导出 Excel", "YesNo Icon!" . owner) != "Yes")
+            return
+    }
+    button.Enabled := false
+    busy := ModernPanelBusyShow("导出 Excel 电缆清册", "正在套用模板、生成清册和汇总…", Chr(0xE9F9), "green")
+    try {
+        result := CableSortExportWorkbook(st, output, template, project)
+        cache := CableSortWorkbookTemplate()
+        SplitPath(cache, , &cacheDir)
+        DirCreate(cacheDir)
+        if (StrLower(template) != StrLower(cache))
+            try FileCopy(template, cache, 1)
+        st["projectName"] := project
+        st["ctl"]["status"].Value := "已导出 " . result[3] . " 根电缆：" . result[2] . "；未填长度 " . result[4] . " 根。"
+        CableSortSaveProgress(st)
+        g.Destroy()
+    } catch as e {
+        MsgBox("导出失败：`n" . e.Message, "导出 Excel", "Iconx" . owner)
+    } finally {
+        ModernPanelBusyClose(busy)
+        try button.Enabled := true
+    }
+}
+
+; 独立调用边界供回归使用：不连接 CAD、不打开用户工作簿。
+CableSortExportWorkbook(st, output, template, project := "") {
+    token := DllCall("GetCurrentProcessId", "UInt") . "-" . A_TickCount
+    input := A_Temp . "\cable-workbook-" . token . ".csv"
+    report := A_Temp . "\cable-workbook-" . token . ".txt"
+    if (RegExMatch(project, '["\r\n]'))
+        throw Error("项目名称不能包含双引号或换行。")
+    try {
+        f := FileOpen(input, "w", "UTF-8")
+        f.Write(CableSortWorkbookCsvText(st["job"], st["bubbles"]))
+        f.Close()
+        command := CableSortWorkbookToolCommand() . ' --template "' . template . '" --input "' . input . '" --output "' . output . '" --report "' . report . '"'
+        if (project != "")
+            command .= ' --project-name "' . project . '"'
+        exitCode := RunWait(command, , "Hide")
+        message := FileExist(report) ? Trim(FileRead(report, "UTF-8"), "`r`n") : "导出工具没有生成结果报告。退出代码：" . exitCode
+        parts := StrSplit(message, "`t")
+        if (exitCode != 0 || parts.Length < 4 || parts[1] != "OK" || !FileExist(output))
+            throw Error(message)
+        return parts
+    } finally {
+        try FileDelete(input)
+        try FileDelete(report)
+    }
+}
+
 CableSortApply(st) {
     global CableSortResultPath
     if CableSortIsCsv(st)
+        return CableSortSaveCsv(st)
+    ; 型号是面板内的覆盖值，旧插件协议只传行号；有覆盖时直接另存，避免丢掉型号。
+    if CableSortHasModelOverrides(st)
         return CableSortSaveCsv(st)
     title := "电缆排序", owner := " Owner" . st["gui"].Hwnd
     job := st["job"]
@@ -1954,7 +2189,7 @@ CableSortPreview(st, showOptions := "") {
     g.SetFont("s9 Norm c6B7280")
     sub := g.AddText("x16 y42 w900 h18 +0x4000", "共 " . rows.Length . " 行 · " . st["bubbles"].Length . " 个分类"
         . (un ? " · 未分类 " . un . " 项不导出" : "") . (deleted ? " · 已删除 " . deleted . " 项不导出" : "")
-        . " · " . (CableSortIsCsv(st) ? "另存为新的 CSV（UTF-8 带 BOM）" : "由中望 CAD 追加写到桌面 CSV")
+        . " · " . (CableSortIsCsv(st) || CableSortHasModelOverrides(st) ? "另存为新的 CSV（UTF-8 带 BOM）" : "由 CAD 追加写到桌面 CSV")
         . " · 没有表头，下面的列名只是说明")
     g.SetFont("s10 Norm c1F2329")
     lv := g.AddListView("x16 y70 w900 h500 NoSort NoSortHdr -E0x200 +0x4000000", heads)
@@ -2130,9 +2365,9 @@ CableSortZoomLayout(z, mm, w, h) {
     z["sclear"].Move(16 + sw - 28, 66 + (sh - 18) // 2)
     top := 66 + sh + 10
     z["lv"].Move(16, top, w - 32, Max(60, h - top - 12))
-    rest := Max(160, w - 32 - 4 - SysGet(2) - 50 - 130 - 110)
+    rest := Max(160, w - 32 - 4 - SysGet(2) - 50 - 130 - 205)
     z["lv"].ModifyCol(1, "50 Integer"), z["lv"].ModifyCol(2, 130), z["lv"].ModifyCol(3, rest // 2)
-    z["lv"].ModifyCol(4, rest - rest // 2), z["lv"].ModifyCol(5, 110)
+    z["lv"].ModifyCol(4, rest - rest // 2), z["lv"].ModifyCol(5, 205)
     DllCall("RedrawWindow", "Ptr", z["gui"].Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x85)   ; 挪位后整窗重画，免得首次显示留残影
 }
 

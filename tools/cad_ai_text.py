@@ -34,8 +34,10 @@ ANTHROPIC_MAX_TOKENS = 32000
 ANTHROPIC_MIN_TOKENS = 8192
 TABLE_ROW_TOLERANCE = 0.3
 DEFAULT_REQUEST = "模板复制成参照表的每一行一份，模板里的占位符和待定文字按表头含义换成这一行的值。"
+AGY_DEFAULT_MODEL = "gemini-4-hydrogen-medium"
 CONFIG_PATH = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "AutoHotkeyPanel" / "cad-ai-config.ini"
 PROVIDER_DEFAULTS = {
+    "antigravity": {"label": "Antigravity 常驻", "base_url": "", "model": AGY_DEFAULT_MODEL},
     "claude_code": {"label": "Claude Code 登录", "base_url": "", "model": "sonnet"},
     "anthropic": {"label": "Anthropic 兼容接口", "base_url": "https://api.anthropic.com", "model": "claude-sonnet-5-5"},
     "openai": {"label": "OpenAI 兼容接口", "base_url": "https://api.openai.com/v1", "model": ""},
@@ -43,9 +45,26 @@ PROVIDER_DEFAULTS = {
 
 SYSTEM_PROMPT = """你是电气二次图纸的文字批量处理助手。用户给出一份模板文字、一张参照表和修改要求，模板要复制多份，每份按参照表的一行改写。
 
-你不重打文字，只输出一个 JSON 规则对象，由程序逐份套用。只输出 JSON，不要代码块，不要解释。
+你不重打文字，只输出一个 JSON 规则对象，由程序逐份套用。禁止调用任何工具、命令或读写文件，只输出 JSON，不要代码块，不要解释。
 
-JSON 格式：
+JSON 格式（两种模式二选一，参照表规整时**优先模式 A**，输出极短、速度最快）：
+
+模式 A（参照表每行列数相同、无合并单元格时优先使用，**不要**抄写 copies）：
+{
+  "has_header": true,
+  "columns": ["变量名1", "变量名2"],
+  "label_col": 0,
+  "rules": [
+    {"find": "要替换的字面文字", "replace": "含 {变量名} 的新文字"},
+    {"regex": "Python 正则", "replace": "含 {变量名} 的新文字，可用 \\\\1"}
+  ],
+  "must_not_remain": ["改完后任何一行都不允许再匹配的 Python 正则"],
+  "offset": null,
+  "notes": []
+}
+说明：columns 长度必须等于参照表列数，用不上的列填 null；若参照表第一行本身就是数据（无表头），has_header 填 false。程序会自动把参照表全部行展开为 copies。
+
+模式 B（无参照表，或参照表有合并单元格/各行列数不一致时使用）：
 {
   "copies": [{"label": "这一份的名字", "vars": {"变量名": "值"}}],
   "rules": [
@@ -54,7 +73,7 @@ JSON 格式：
   ],
   "must_not_remain": ["改完后任何一行都不允许再匹配的 Python 正则"],
   "offset": null,
-  "notes": ["拿不准、需要用户核对的地方"]
+  "notes": []
 }
 
 要求：
@@ -110,9 +129,13 @@ def parse_template(text):
 
 
 def default_offset(items):
-    """默认向下排列：相邻两份之间空出 2 倍最常见的行距。"""
+    """默认向下排列：相邻两份之间空出 2 倍最常见的行距（忽略同一行左右列微小 Y 偏差）。"""
     ys = sorted({item[1] for item in items}, reverse=True)
-    gaps = [round(a - b, 2) for a, b in zip(ys, ys[1:])]
+    row_ys = []
+    for y in ys:
+        if not row_ys or row_ys[-1] - y > 0.5:
+            row_ys.append(y)
+    gaps = [round(a - b, 2) for a, b in zip(row_ys, row_ys[1:])]
     pitch = max(set(gaps), key=gaps.count) if gaps else 10.0
     return [0.0, -round(ys[0] - ys[-1] + pitch * OFFSET_GAP_ROWS, 2)]
 
@@ -161,7 +184,84 @@ def rewrite_line(text, rules, variables, rule_hits):
     return "".join(part for part, _ in segments)
 
 
-def expand(items, plan):
+def parse_regular_table(table):
+    """若参照表每行列数一致（坐标表、制表符表或 | 表格），返回二维列表 [[c0, c1, ...], ...]；否则返回 None。"""
+    text = (table or "").strip()
+    if not text:
+        return None
+    raw_lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(raw_lines) < 2:
+        return None
+    # 1) 坐标表（x,y 文字）
+    cells = []
+    all_coord = True
+    for line in raw_lines:
+        m = LINE_RE.match(line)
+        if not m:
+            all_coord = False
+            break
+        cells.append((float(m[2]), float(m[1]), m[3]))
+    if all_coord and cells:
+        ys = sorted({c[0] for c in cells}, reverse=True)
+        gaps = sorted(a - b for a, b in zip(ys, ys[1:]) if a - b > 0.05)
+        pitch = gaps[len(gaps) // 2] if gaps else 1.0
+        grouped = []
+        for c in sorted(cells, key=lambda item: -item[0]):
+            if grouped and grouped[-1][0] - c[0] <= pitch * TABLE_ROW_TOLERANCE:
+                grouped[-1][1].append(c)
+            else:
+                grouped.append((c[0], [c]))
+        rows = [[c[2] for c in sorted(row, key=lambda item: item[1])] for _, row in grouped]
+    else:
+        # 2) 制表符或 | 分隔表
+        sep = "\t" if any("\t" in ln for ln in raw_lines) else ("|" if all("|" in ln for ln in raw_lines) else None)
+        if not sep:
+            return None
+        rows = []
+        for ln in raw_lines:
+            if sep == "|" and re.fullmatch(r"[|:\-\s]+", ln.strip()):
+                continue
+            parts = ln.strip("|").split("|") if sep == "|" else ln.split("\t")
+            rows.append([p.strip() for p in parts])
+    if len(rows) < 2:
+        return None
+    width = len(rows[0])
+    if width < 1 or any(len(r) != width for r in rows):
+        return None
+    return rows
+
+
+def materialize_copies(plan, table_rows):
+    """当 AI 返回模式 A（columns + has_header）时，由脚本把规整参照表极速展开为 copies。"""
+    if plan.get("copies") or not plan.get("columns") or not table_rows:
+        return plan
+    columns = plan.get("columns")
+    width = len(table_rows[0])
+    if not isinstance(columns, list) or len(columns) != width:
+        raise ValidationFailure([f"columns 长度（{len(columns) if isinstance(columns, list) else '无效'}）与参照表列数（{width}）不一致。"])
+    has_header = bool(plan.get("has_header", True))
+    data_rows = table_rows[1:] if has_header else table_rows
+    if not data_rows:
+        raise ValidationFailure(["参照表去掉表头后没有数据行。"])
+    label_col = plan.get("label_col")
+    copies = []
+    for idx, row in enumerate(data_rows, 1):
+        vars_dict = {}
+        for col, val in zip(columns, row):
+            if col is not None and str(col).strip():
+                vars_dict[str(col).strip()] = val
+        if isinstance(label_col, int) and 0 <= label_col < len(row):
+            label = row[label_col]
+        else:
+            label = next(iter(vars_dict.values()), f"第{idx}份")
+        copies.append({"label": label, "vars": vars_dict})
+    out = dict(plan)
+    out["copies"] = copies
+    return out
+
+
+def expand(items, plan, table_rows=None):
+    plan = materialize_copies(plan, table_rows)
     copies = plan.get("copies") or []
     rules = plan.get("rules") or []
     forbidden = plan.get("must_not_remain") or []
@@ -205,7 +305,16 @@ def expand(items, plan):
     for index, rule in enumerate(rules):
         if rule_hits[index][0] == 0:
             errors.append(f"规则一次也没有命中：{rule.get('find') or rule.get('regex')}")
-    for pattern in forbidden + [r"\*"]:
+    check_patterns = list(forbidden)
+    # 仅对 find 字面量本身含 * 的规则自动检查该字面量是否残留（不碰 regex 量词如 .*，也不误杀 3*2.5 等正常截面）
+    var_values = [str(v) for c in copies for v in (c.get("vars") or {}).values()]
+    for rule in rules:
+        lit = rule.get("find")
+        if lit and "*" in lit and not any(lit in v for v in var_values):
+            pat = re.escape(lit)
+            if pat not in check_patterns:
+                check_patterns.append(pat)
+    for pattern in check_patterns:
         try:
             regex = re.compile(pattern)
         except re.error as err:
@@ -256,10 +365,21 @@ def dpapi_decrypt(encoded):
         ctypes.windll.kernel32.LocalFree(ctypes.cast(target.data, ctypes.c_void_p))
 
 
-def load_settings(path):
+def load_settings(path, engine_section=None, engine_override=""):
     parser = configparser.RawConfigParser()
     if Path(path).exists():
         parser.read(path, encoding="utf-16")
+    ov = (engine_override or "").strip().lower()
+    if not ov and engine_section:
+        ov = parser.get(engine_section, "engine", fallback="api").strip().lower()
+    if ov == "antigravity":
+        agy_model = parser.get("antigravity", "model", fallback="").strip() or AGY_DEFAULT_MODEL
+        return {
+            "provider": "antigravity",
+            "base_url": "",
+            "model": agy_model,
+            "api_key": "",
+        }
     provider = parser.get("general", "provider", fallback="claude_code")
     if provider not in PROVIDER_DEFAULTS:
         raise RuntimeError(f"未知的接口类型：{provider}")
@@ -370,6 +490,8 @@ def read_image(path):
 
 
 def ask_image(path, settings):
+    if settings["provider"] == "antigravity":
+        raise RuntimeError("图片识别请切回“原有 API”（OpenAI / Anthropic 兼容或 Claude Code）。")
     data, media_type, extension = read_image(path)
     instruction = "转写这张图片里的表格。"
     if settings["provider"] == "claude_code":
@@ -414,15 +536,34 @@ def table_report(rows):
     return "\r\n".join(lines)
 
 
-def ask_ai(prompt, settings, system=SYSTEM_PROMPT):
+def ask_ai_ex(prompt, settings, system=SYSTEM_PROMPT, channel="text", reset=False):
     provider = settings["provider"]
+    if provider == "antigravity":
+        sys_dir = str(Path(__file__).resolve().parent)
+        if sys_dir not in sys.path:
+            sys.path.insert(0, sys_dir)
+        import agy_daemon
+        res = agy_daemon.ask_antigravity_ex(
+            prompt,
+            model=settings.get("model") or AGY_DEFAULT_MODEL,
+            system=system,
+            channel=channel,
+            reset=reset,
+            timeout=AI_TIMEOUT_SECONDS,
+        )
+        return res["response"], res
     if provider == "claude_code":
-        return ask_claude_code(prompt, settings["model"], system)
+        return ask_claude_code(prompt, settings["model"], system), {}
     if not settings["api_key"]:
         raise RuntimeError("还没有填写 API Key，请打开“AI 设置”。")
     if not settings["model"]:
         raise RuntimeError("还没有填写模型名称，请打开“AI 设置”。")
-    return ask_anthropic(prompt, settings, system) if provider == "anthropic" else ask_openai(prompt, settings, system)
+    txt = ask_anthropic(prompt, settings, system) if provider == "anthropic" else ask_openai(prompt, settings, system)
+    return txt, {}
+
+
+def ask_ai(prompt, settings, system=SYSTEM_PROMPT, channel="text", reset=False):
+    return ask_ai_ex(prompt, settings, system=system, channel=channel, reset=reset)[0]
 
 
 def ask_claude_code(prompt, model, system, tools="", image_folder=None):
@@ -474,21 +615,33 @@ def unique_texts(items):
     return "\n".join(dict.fromkeys(item[2] for item in items))
 
 
-def build_prompt(items, table, request):
+def build_prompt(items, table, request, table_rows=None):
+    if table_rows:
+        sample_n = min(4, len(table_rows))
+        sample_lines = [f"第 {i} 行：" + " | ".join(r) for i, r in enumerate(table_rows[:sample_n], 1)]
+        table_block = (
+            f"参照表（结构规整：共 {len(table_rows)} 行、每行 {len(table_rows[0])} 列；请用模式 A 只返回 columns/has_header/rules，不要抄写 copies！以下展示前 {sample_n} 行）：\n"
+            + "\n".join(sample_lines)
+        )
+    else:
+        table_block = f"参照表：\n{format_table(table).strip() or '（无）'}"
     return (f"修改要求：\n{request.strip() or DEFAULT_REQUEST}\n\n模板文字（已去重）：\n{unique_texts(items)}\n\n"
-            f"参照表：\n{format_table(table).strip() or '（无）'}\n")
+            f"{table_block}\n")
 
 
 def plan_with_ai(items, table, request, settings):
-    prompt = build_prompt(items, table, request)
+    table_rows = parse_regular_table(table)
+    prompt = build_prompt(items, table, request, table_rows=table_rows)
     last_error = ""
-    for _ in range(2):
+    for attempt in range(2):
         try:
-            plan = extract_json(ask_ai(prompt, settings))
-            return plan, expand(items, plan)
+            raw = ask_ai(prompt, settings, channel="text", reset=(attempt == 0))
+            plan = extract_json(raw)
+            plan = materialize_copies(plan, table_rows)
+            return plan, expand(items, plan, table_rows=table_rows)
         except (ValueError, ValidationFailure, re.error, IndexError, TypeError, KeyError, AttributeError) as err:
             last_error = str(err)
-            prompt = build_prompt(items, table, request) + f"\n上一次的规则校验没有通过：\n{last_error}\n请修正后重新输出完整 JSON。"
+            prompt = build_prompt(items, table, request, table_rows=table_rows) + f"\n上一次的规则校验没有通过：\n{last_error}\n请修正后重新输出完整 JSON。"
     raise ValidationFailure([last_error])
 
 
@@ -524,6 +677,8 @@ def main():
     parser.add_argument("--out")
     parser.add_argument("--report", required=True)
     parser.add_argument("--config", default=str(CONFIG_PATH))
+    parser.add_argument("--engine", default="", choices=["", "api", "antigravity"], help="引擎覆盖：api 或 antigravity")
+    parser.add_argument("--agy-model", default="", help="Antigravity 模型名称覆盖")
     parser.add_argument("--test", action="store_true", help="只测试 AI 接口能否连通")
     parser.add_argument("--read-image", help="把图片里的表格识别成制表符分隔的文字")
     args = parser.parse_args()
@@ -531,12 +686,14 @@ def main():
     report_path = Path(args.report)
     try:
         if args.test:
-            settings = load_settings(args.config)
-            answer = ask_ai("只回答 OK", settings, "你是接口连通性测试，只回答 OK。").strip()
+            settings = load_settings(args.config, engine_section="cad_text", engine_override=args.engine)
+            if args.agy_model and settings["provider"] == "antigravity":
+                settings["model"] = args.agy_model
+            answer = ask_ai("只回答 OK", settings, "你是接口连通性测试，禁止调用任何工具，只回答 OK。", channel="test", reset=True).strip()
             report_path.write_text(f"连接成功：{describe_settings(settings)}\r\n模型回复：{answer[:100]}", encoding="utf-8", newline="")
             return 0
         if args.read_image:
-            settings = load_settings(args.config)
+            settings = load_settings(args.config, engine_section="cad_text", engine_override=args.engine)
             rows = clean_table(ask_image(args.read_image, settings))
             if len(rows) < 2:
                 raise RuntimeError("没有从图片里识别出表格，所选模型可能不支持图片。")
@@ -552,7 +709,9 @@ def main():
         else:
             table = read_text(args.table) if args.table else ""
             request = read_text(args.request) if args.request else ""
-            settings = load_settings(args.config)
+            settings = load_settings(args.config, engine_section="cad_text", engine_override=args.engine)
+            if args.agy_model and settings["provider"] == "antigravity":
+                settings["model"] = args.agy_model
             plan, result = plan_with_ai(items, table, request, settings)
     except ValidationFailure as err:
         report_path.write_text("校验没有通过，未生成结果：\r\n" + "\r\n".join(err.errors), encoding="utf-8")

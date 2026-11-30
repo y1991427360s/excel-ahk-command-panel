@@ -294,3 +294,11 @@ PdfToolCommand(title) {
     }
     return '"' . tool . '"'
 }
+
+; 分享版的 Excel 清册导出入口；模板由使用者在窗口里选择，不随安装包分发。
+CableSortWorkbookToolCommand() {
+    tool := A_ScriptDir . "\cable-workbook-export.exe"
+    if !FileExist(tool)
+        throw Error("找不到清册导出工具：`n" . tool . "`n请重新安装完整的分享包。")
+    return '"' . tool . '"'
+}

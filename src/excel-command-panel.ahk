@@ -1,7 +1,8 @@
-﻿#Requires AutoHotkey v2.0
+#Requires AutoHotkey v2.0
 #SingleInstance Force
 Persistent
 #Include spreadsheet-export.ahk
+#Include cad-table.ahk
 #Include spreadsheet-numeric-offset.ahk
 #Include spreadsheet-text-transform.ahk
 #Include spreadsheet-duplicate-highlight.ahk
@@ -11,6 +12,8 @@ Persistent
 #Include cad-report-card.ahk
 #Include cad-cable-panel.ahk
 #Include cad-ai-text.ahk
+#Include cad-ai-select.ahk
+#Include cad-ai-command.ahk
 #Include cable-sort.ahk
 #Include file-latest-version.ahk
 #Include custom-hotkeys.ahk
@@ -201,9 +204,17 @@ ShowAutomationPanel() {
     ModernPanelRow(ui, ["重载中望 CAD 插件", ReloadZwcadAaLsp, true, Chr(0xE72C)], ["重载 AutoCAD 插件", ReloadAutocadAaLsp, true, Chr(0xE72C)])
 
     ModernPanelBeginPage(ui, "cadai", contentX, contentY, contentW)
-    ModernPanelSection(ui, "AI 批量改写（中望 CAD）")
-    ModernPanelRow(ui, ["打开 AI 改文字窗口", OpenCadAiTextWindow, true, Chr(0xE945)])
-    ModernPanelNote(ui, "模板复制多份并按参照表改写：从 CAD 取模板和表格，写要求，AI 出规则，程序展开校验，再写回图纸。", 2)
+    ModernPanelSection(ui, "AI 辅助操作（中望 CAD）")
+    ModernPanelRow(ui, ["AI 批量生成文字", OpenCadAiTextWindow, true, Chr(0xE945)]
+        , ["AI 改选中文字", OpenCadAiSelectWindow, true, Chr(0xE8B3)])
+    ModernPanelRow(ui, ["AI 执行 CAD 指令", OpenCadAiCommandWindow, true, Chr(0xE756)])
+    ModernPanelNote(ui, "批量生成文字：按参照表把模板复制多份并改写；改选中文字：直接改当前选中的文字；执行 CAD 指令：一句话筛选、改色、改字高、对齐、移动等。", 2)
+    ModernPanelSpace(ui, 6)
+    ModernPanelSection(ui, "CAD ⇄ Excel/WPS 表格")
+    ModernPanelRow(ui, ["读取 CAD 表格", CadTableReadCad, true, Chr(0xE8B5)]
+        , ["写入 Excel/WPS", CadTableReceive, true, Chr(0xE8A5)])
+    ModernPanelRow(ui, ["表格选区→CAD", CadTableSend, true, Chr(0xE8B6)])
+    ModernPanelNote(ui, "先读取完整 CAD 表格，再切到 Excel/WPS 写入新工作簿；反向先选表格区域。保留合并格，CAD 行高5、字高3。", 2)
     ModernPanelSpace(ui, 6)
     ModernPanelSection(ui, "文字进出 CAD")
     ModernPanelRow(ui, ["提取文字及坐标 QW2", RunZwcadCommand.Bind("QW2", "提取文字"), true, Chr(0xE8C8)]
@@ -213,6 +224,12 @@ ShowAutomationPanel() {
     ModernPanelSection(ui, "电缆清册排序导出（YSDL3）")
     ModernPanelRow(ui, ["打开 CSV 重新整理", CableSortOpenCsv, true, Chr(0xE8E5)])
     ModernPanelNote(ui, "排序窗口在 CAD 里运行 YSDL3 后自动弹出。导出过的 CSV 可在这里打开重新整理、另存新 CSV，不需要 CAD。", 2)
+
+    ; 本页新增表格互转后允许滚动，沿用既有滚动条，避免底部电缆入口被遮住。
+    ModernPanelAddScrollRegion(ui, "cadTablePage", "cadai", contentX, contentY, contentX + contentW, 564, ui["y"])
+    for element in ui["elements"]
+        if (element["page"] = "cadai")
+            element["scroll"] := "cadTablePage"
 
     ModernPanelBeginPage(ui, "rename", contentX, contentY, contentW)
     ModernPanelSection(ui, "添加")
@@ -237,8 +254,9 @@ ShowAutomationPanel() {
         , ["Excel 转 PDF", ConvertSelectedExcelFilesToPdf, hasFiles, Chr(0xE80A)])
     ModernPanelRow(ui, ["PPT 转 PDF", ConvertSelectedPowerPointFilesToPdf, hasFiles, Chr(0xE8A1)]
         , ["图片合并为 PDF", MergeSelectedImagesToPdf, hasFiles, Chr(0xE91B)])
-    ModernPanelRow(ui, ["找出最新版本", FindLatestFileVersions, hasFiles, Chr(0xE81C)])
-    ModernPanelNote(ui, "PDF、图片均按文件名顺序合并到首个文件所在文件夹（图片每张一页 A4，横图横版）；统计图幅可选 PDF、文件夹或 rar/zip/7z。Word、Excel、PPT 转为同目录同名 PDF，覆盖前会确认。", 4)
+    ModernPanelRow(ui, ["找出最新版本", FindLatestFileVersions, hasFiles, Chr(0xE81C)]
+        , ["PDF 转 CAD 图纸", ConvertSelectedPdfFilesToCad, hasFiles, Chr(0xE8A5)])
+    ModernPanelNote(ui, "PDF、图片均按文件名顺序合并到首个文件所在文件夹（图片每张一页 A4，横图横版）；统计图幅可选 PDF、文件夹或 rar/zip/7z。Word、Excel、PPT 转为同目录同名 PDF；PDF 转为同名 DWG（只转矢量，扫描件不行）。覆盖前会确认。", 4)
 
     ModernPanelBeginPage(ui, "hotkeys", contentX, contentY, contentW)
     ModernPanelSection(ui, "自定义快捷键")
@@ -2465,9 +2483,12 @@ CaptureSpreadsheetSelectionContext(hwnd) {
         return ""
     }
 
-    app := GetSpreadsheetApplication(progId, hwnd)
+    ; 快照必须来自打开面板前的窗口，不能先从 ROT 取另一个 Excel 实例。
+    app := GetSpreadsheetApplicationFromWindow(hwnd)
     if !IsObject(app)
-        return Map("error", "无法连接当前表格程序，请确认面板与表格都以普通权限运行。")
+        app := TryGetActiveComObject(progId)
+    if !SpreadsheetAppMatchesWindow(app, hwnd)
+        return Map("error", "无法连接原表格窗口；已停止以避免读取其他实例。请确认面板与表格均为普通权限。")
 
     try {
         selection := app.Selection
@@ -2493,6 +2514,27 @@ CaptureSpreadsheetSelectionContext(hwnd) {
         "worksheetName", worksheetName,
         "selectionAddress", selectionAddress
     )
+}
+
+; 判断 COM 取到的表格程序是否就是 hwnd 这个窗口，防止误读/误改另一个实例。
+; 先比进程号；WPS 一体化窗口下 Application.Hwnd 不指向主窗口、进程号对不上，
+; 再核对窗口标题是否含该程序的活动工作簿名（WPS 标题可能省略扩展名）。
+SpreadsheetAppMatchesWindow(app, hwnd) {
+    if !IsObject(app) || !hwnd
+        return false
+    try {
+        if WinGetPID("ahk_id " . (app.Hwnd & 0xFFFFFFFF)) = WinGetPID("ahk_id " . hwnd)
+            return true
+    }
+    try {
+        activeName := app.ActiveWorkbook.Name
+        winTitle := WinGetTitle("ahk_id " . hwnd)
+        if (activeName != "" && InStr(winTitle, activeName))
+            return true
+        SplitPath(activeName, , , , &baseName)
+        return baseName != "" && InStr(winTitle, baseName) > 0
+    }
+    return false
 }
 
 GetSpreadsheetSelectionContext(title) {
@@ -3106,15 +3148,18 @@ MergeSelectedPdfFiles() {
     commandLine := tool . ' merge "' . outputPath . '"'
     for _, path in pdfFiles
         commandLine .= ' "' . path . '"'
+    busy := ModernPanelBusyShow("正在合并 PDF", pdfFiles.Length . " 个 PDF · 按文件名顺序合并，请稍候", Chr(0xE8F1), "purple")
     try {
         exitCode := RunWait(commandLine, outputDir, "Hide")
+        ModernPanelBusyClose(busy)
         if (exitCode != 0) {
-            MsgBox("PDF 合并失败。请确认 PDF 未损坏、未加密，且目标文件没有被其他程序打开。`n`n退出代码：" . exitCode, title, "Icon!")
+            ShowConversionError(title, "没有生成合并结果", "请确认 PDF 未损坏、未加密，且目标文件没有被其他程序打开。退出代码：" . exitCode)
             return
         }
-        TrayTip("已合并 " . pdfFiles.Length . " 个 PDF 文件。", title, 1)
+        ShowConversionResult(title, "个 PDF", [Map("path", outputPath, "detail", "由 " . pdfFiles.Length . " 个 PDF 合并 · " . outputDir)], [], "已合并为")
     } catch as err {
-        MsgBox("PDF 合并失败：`n`n" . err.Message, title, "Icon!")
+        ModernPanelBusyClose(busy)
+        ShowConversionError(title, "合并时出错", err.Message)
     }
 }
 
@@ -3170,18 +3215,18 @@ MergeSelectedImagesToPdf() {
     commandLine := tool . ' images "' . outputPath . '"'
     for _, path in imageFiles
         commandLine .= ' "' . path . '"'
-    ToolTip("正在生成 PDF，请稍候…")
+    busy := ModernPanelBusyShow("正在把图片合成 PDF", imageFiles.Length . " 张图片 · 每张一页，请稍候", Chr(0xE91B), "teal")
     try {
         exitCode := RunWait(commandLine, outputDir, "Hide")
-        ToolTip()
+        ModernPanelBusyClose(busy)
         if (exitCode != 0) {
-            MsgBox("生成 PDF 失败。请确认图片能正常打开，且目标 PDF 没有被其他程序占用。`n`n退出代码：" . exitCode, title, "Icon!")
+            ShowConversionError(title, "没有生成 PDF", "请确认图片能正常打开，且目标 PDF 没有被其他程序占用。退出代码：" . exitCode)
             return
         }
-        TrayTip("已将 " . imageFiles.Length . " 张图片合成 PDF。", title, 1)
+        ShowConversionResult(title, "个 PDF", [Map("path", outputPath, "detail", imageFiles.Length . " 张图片 · " . outputDir)], [], "已合成")
     } catch as err {
-        ToolTip()
-        MsgBox("生成 PDF 失败：`n`n" . err.Message, title, "Icon!")
+        ModernPanelBusyClose(busy)
+        ShowConversionError(title, "生成时出错", err.Message)
     }
 }
 
@@ -3221,10 +3266,10 @@ CountSelectedDrawingSheetSizes() {
     for _, path in sources
         commandLine .= ' "' . RTrim(path, "\") . '"'
 
-    ToolTip("正在统计图幅，压缩包需要先解压，请稍候…")
+    busy := ModernPanelBusyShow("正在统计图幅", "压缩包需要先解压，请稍候", Chr(0xE9D2), "blue")
     try {
         exitCode := RunWait(commandLine, , "Hide")
-        ToolTip()
+        ModernPanelBusyClose(busy)
         report := FileExist(reportPath) ? FileRead(reportPath, "UTF-8") : ""
         row := FileExist(rowPath) ? FileRead(rowPath, "UTF-8") : ""
         if (report = "") {
@@ -3237,7 +3282,7 @@ CountSelectedDrawingSheetSizes() {
         }
         ShowSheetSizeReport(title, report, row)
     } catch as err {
-        ToolTip()
+        ModernPanelBusyClose(busy)
         MsgBox("统计图幅失败：`n`n" . err.Message, title, "Icon!")
     } finally {
         for _, tempPath in [reportPath, rowPath]
@@ -3332,21 +3377,34 @@ RunVideoTool(title, videos, toolArgs, outputPattern, actionName) {
         exitCode := RunWait(commandLine, , "Hide")
         ModernPanelBusyClose(busy)
         report := FileExist(logPath) ? FileRead(logPath, "UTF-8") : ""
-        if (exitCode != 0 || report = "") {
-            if (report = "") {
-                errText := FileExist(errPath) ? Trim(FileRead(errPath, "CP0"), " `r`n") : ""
-                report := actionName . "失败，没有得到结果。" . (errText != "" ? "`n`n" . SubStr(errText, -1500) : "")
-            }
-            MsgBox(report . "`n`n退出代码：" . exitCode, title, "Icon!")
+        if (report = "") {
+            errText := FileExist(errPath) ? Trim(FileRead(errPath, "CP0"), " `r`n") : ""
+            ShowConversionError(title, actionName . "没有得到结果", (errText != "" ? SubStr(errText, -600) . " · " : "") . "退出代码：" . exitCode)
             return
         }
-        if (videos.Length = 1)
-            TrayTip(report, title, 1)
-        else
-            MsgBox(report, title, "Iconi")
+        ; video_tools 日志每行“成功  名称 → 结果”“跳过  名称：原因”“失败  名称：原因”
+        successList := []
+        failedList := []
+        for _, line in StrSplit(report, "`n", "`r") {
+            if RegExMatch(line, "^成功\s+(.+?) → (.*)$", &m) {
+                SplitPath(videos[1], , &firstDir)
+                for _, path in videos {
+                    SplitPath(path, &videoName, &videoDir)
+                    if (videoName = m[1])
+                        firstDir := videoDir
+                }
+                outName := RegExReplace(m[2], "（[^（]*$")
+                successList.Push(Map("path", firstDir . "\" . outName, "detail", m[2]))
+            } else if RegExMatch(line, "^(跳过|失败)\s+(.+?)：(.*)$", &m) {
+                failedList.Push(Map("name", m[2], "detail", m[3], "state", m[1] = "跳过" ? "skip" : "fail"))
+            } else if (Trim(line) != "") {
+                failedList.Push(Map("name", Trim(line), "detail", "", "state", "fail"))
+            }
+        }
+        ShowConversionResult(title, isGif ? "个视频转为 GIF" : "个视频", successList, failedList, isGif ? "已把" : "已" . actionName)
     } catch as err {
         ModernPanelBusyClose(busy)
-        MsgBox(title . "失败：`n`n" . err.Message, title, "Icon!")
+        ShowConversionError(title, "处理时出错", err.Message)
     } finally {
         for _, tempPath in [logPath, errPath]
             if FileExist(tempPath)
@@ -3645,6 +3703,7 @@ ConvertSelectedExcelFilesToPdf() {
     excel := ""
     successList := []
     failedList := []
+    busy := ModernPanelBusyShow("正在把 Excel 转为 PDF", outputFiles.Length . " 个工作簿 · 正在启动 Excel，请稍候", Chr(0xE80A), "green")
     try {
         excel := ComObject("Excel.Application")
         excel.Visible := false
@@ -3653,7 +3712,9 @@ ConvertSelectedExcelFilesToPdf() {
         excel.AskToUpdateLinks := false
         excel.AutomationSecurity := 3
 
-        for _, item in outputFiles {
+        for index, item in outputFiles {
+            SplitPath(item["source"], &sourceName)
+            ModernPanelBusyUpdate(busy, "第 " . index . "/" . outputFiles.Length . " 个：" . sourceName)
             tempOutput := item["output"] . ".tmp-" . A_NowUTC . "-" . Random(100000, 999999) . ".pdf"
             workbook := ""
             sheetStates := []
@@ -3698,18 +3759,12 @@ ConvertSelectedExcelFilesToPdf() {
     } finally {
         if IsObject(excel)
             try excel.Quit()
+        ModernPanelBusyClose(busy)
     }
 
-    if (failedList.Length > 0) {
-        message := "转换完成：成功 " . successList.Length . " 个，失败 " . failedList.Length . " 个。`n`n"
-            . JoinLines(failedList, 6)
-        if (successList.Length > 0)
-            message .= "`n`n成功生成：`n" . JoinLines(successList, 6)
-        MsgBox(message, title, "Icon!")
-    } else {
+    if (failedList.Length = 0)
         LogPanelDiagnostic("Excel转换完成", "successCount=" . successList.Length . "; failedCount=0")
-        TrayTip("已将 " . successList.Length . " 个 Excel 工作簿转换为 PDF。", title, 1)
-    }
+    ShowConversionResult(title, "个 Excel 工作簿", successList, failedList)
 }
 
 ConvertSelectedWordFilesToPdf() {
@@ -3768,13 +3823,16 @@ ConvertSelectedWordFilesToPdf() {
     word := ""
     successList := []
     failedList := []
+    busy := ModernPanelBusyShow("正在把 Word 转为 PDF", outputFiles.Length . " 个文档 · 正在启动 Word，请稍候", Chr(0xE8A5), "blue")
     try {
         word := ComObject("Word.Application")
         word.Visible := false
         word.DisplayAlerts := 0
         word.AutomationSecurity := 3
 
-        for _, item in outputFiles {
+        for index, item in outputFiles {
+            SplitPath(item["source"], &sourceName)
+            ModernPanelBusyUpdate(busy, "第 " . index . "/" . outputFiles.Length . " 个：" . sourceName)
             tempOutput := item["output"] . ".tmp-" . A_NowUTC . "-" . Random(100000, 999999) . ".pdf"
             doc := ""
             try {
@@ -3800,18 +3858,12 @@ ConvertSelectedWordFilesToPdf() {
     } finally {
         if IsObject(word)
             try word.Quit(0)
+        ModernPanelBusyClose(busy)
     }
 
-    if (failedList.Length > 0) {
-        message := "转换完成：成功 " . successList.Length . " 个，失败 " . failedList.Length . " 个。`n`n"
-            . JoinLines(failedList, 6)
-        if (successList.Length > 0)
-            message .= "`n`n成功生成：`n" . JoinLines(successList, 6)
-        MsgBox(message, title, "Icon!")
-    } else {
+    if (failedList.Length = 0)
         LogPanelDiagnostic("Word转换完成", "successCount=" . successList.Length . "; failedCount=0")
-        TrayTip("已将 " . successList.Length . " 个 Word 文档转换为 PDF。", title, 1)
-    }
+    ShowConversionResult(title, "个 Word 文档", successList, failedList)
 }
 
 ; PPT 转 PDF：PowerPoint COM 只读打开、无窗口，SaveAs ppSaveAsPDF(32) 到同目录同名 PDF，不保存源文件。
@@ -3873,13 +3925,15 @@ ConvertSelectedPowerPointFilesToPdf() {
     wasRunning := ProcessExist("POWERPNT.EXE")
     successList := []
     failedList := []
-    ToolTip("正在用 PowerPoint 转换 PDF，请稍候…")
+    busy := ModernPanelBusyShow("正在把 PPT 转为 PDF", outputFiles.Length . " 个演示文稿 · 正在启动 PowerPoint，请稍候", Chr(0xE8A1), "orange")
     try {
         app := ComObject("PowerPoint.Application")
         try app.DisplayAlerts := 1        ; ppAlertsNone
         try app.AutomationSecurity := 3   ; 禁用宏
 
-        for _, item in outputFiles {
+        for index, item in outputFiles {
+            SplitPath(item["source"], &sourceName)
+            ModernPanelBusyUpdate(busy, "第 " . index . "/" . outputFiles.Length . " 个：" . sourceName)
             tempOutput := item["output"] . ".tmp-" . A_NowUTC . "-" . Random(100000, 999999) . ".pdf"
             pres := ""
             try {
@@ -3903,7 +3957,7 @@ ConvertSelectedPowerPointFilesToPdf() {
     } catch as err {
         failedList.Push("无法启动 Microsoft PowerPoint。请确认已安装 PowerPoint。`n  " . err.Message)
     } finally {
-        ToolTip()
+        ModernPanelBusyClose(busy)
         if IsObject(app) && !wasRunning {
             try {
                 if (app.Presentations.Count = 0)
@@ -3913,15 +3967,7 @@ ConvertSelectedPowerPointFilesToPdf() {
         app := ""
     }
 
-    if (failedList.Length > 0) {
-        message := "转换完成：成功 " . successList.Length . " 个，失败 " . failedList.Length . " 个。`n`n"
-            . JoinLines(failedList, 6)
-        if (successList.Length > 0)
-            message .= "`n`n成功生成：`n" . JoinLines(successList, 6)
-        MsgBox(message, title, "Icon!")
-    } else {
-        TrayTip("已将 " . successList.Length . " 个 PPT 转换为 PDF。", title, 1)
-    }
+    ShowConversionResult(title, "个 PPT", successList, failedList)
 }
 
 ; HTML 转 PDF：交给 tools\html_to_pdf.py（Playwright 驱动本机 Edge，A4、打印背景；没有 Playwright 时退回
@@ -4008,25 +4054,159 @@ ConvertSelectedHtmlFilesToPdf() {
         }
         if (successList.Length + failedList.Length = 0) {
             errText := FileExist(errPath) ? Trim(FileRead(errPath, "CP0"), " `r`n") : ""
-            MsgBox("HTML 转 PDF 失败，没有得到结果。" . (errText != "" ? "`n`n" . SubStr(errText, -1500) : "")
-                . "`n`n退出代码：" . exitCode, title, "Icon!")
-        } else if (failedList.Length > 0) {
-            message := "转换完成：成功 " . successList.Length . " 个，失败 " . failedList.Length . " 个。`n`n"
-                . JoinLines(failedList, 6)
-            if (successList.Length > 0)
-                message .= "`n`n成功生成：`n" . JoinLines(successList, 6)
-            MsgBox(message, title, "Icon!")
+            ShowConversionError(title, "没有得到转换结果", (errText != "" ? SubStr(errText, -600) . " · " : "") . "退出代码：" . exitCode)
         } else {
-            TrayTip("已将 " . successList.Length . " 个网页转换为 PDF。", title, 1)
+            ShowConversionResult(title, "个网页", successList, failedList)
         }
     } catch as err {
         ModernPanelBusyClose(busy)
-        MsgBox("HTML 转 PDF 失败：`n`n" . err.Message, title, "Icon!")
+        ShowConversionError(title, "转换时出错", err.Message)
     } finally {
         for _, tempFile in [reportPath, errPath]
             if FileExist(tempFile)
                 try FileDelete(tempFile)
     }
+}
+
+; PDF 转 CAD：交给 tools\pdf_to_cad.py（PyMuPDF 读矢量线条、填充和文字 → ezdxf 写 DXF → ODA File Converter
+; 转 DWG，不连接 CAD）。输出到源文件同目录同名 DWG，没装 ODA 时脚本自动改出 DXF。扫描件没有矢量内容，会报告失败。
+ConvertSelectedPdfFilesToCad() {
+    title := "PDF 转 CAD"
+    script := A_ScriptDir . "\..\tools\pdf_to_cad.py"
+    if !FileExist(script) {
+        MsgBox("找不到 PDF 转 CAD 脚本：`n" . script, title, "Icon!")
+        return
+    }
+    pdfFiles := []
+    seenPaths := Map()
+    for _, path in GetSelectedFilePaths() {
+        if DirExist(path)
+            continue
+        SplitPath(path, , , &extension)
+        pathKey := StrLower(path)
+        if (StrLower(extension) = "pdf" && !seenPaths.Has(pathKey)) {
+            seenPaths[pathKey] := true
+            pdfFiles.Push(path)
+        }
+    }
+    if (pdfFiles.Length = 0) {
+        MsgBox("请先在资源管理器或桌面选中至少一个 PDF 文件。", title, "Icon!")
+        return
+    }
+    SortPathsByFileNameLogical(pdfFiles)
+
+    if (pdfFiles.Length > 1) {
+        prompt := "当前选区中检测到 " . pdfFiles.Length . " 个 PDF：`n`n"
+            . JoinLines(pdfFiles, 8)
+            . "`n`n将逐个转换为同名 DWG（多页 PDF 的各页从左到右排在同一张图里），继续吗？"
+        if (MsgBox(prompt, title, "YesNo Icon? Default2") != "Yes")
+            return
+    }
+
+    existingFiles := []
+    for _, path in pdfFiles {
+        SplitPath(path, , &dir, , &nameNoExt)
+        for _, ext in ["dwg", "dxf"] {
+            outputPath := dir . "\" . nameNoExt . "." . ext
+            if FileExist(outputPath)
+                existingFiles.Push(outputPath)
+        }
+    }
+    if (existingFiles.Length > 0) {
+        prompt := "以下同名图纸已存在，转换后可能被覆盖：`n`n"
+            . JoinLines(existingFiles, 8)
+            . "`n`n共 " . existingFiles.Length . " 个。是否继续？"
+        if (MsgBox(prompt, title, "YesNo Icon? Default2") != "Yes")
+            return
+    }
+
+    uniqueSuffix := A_NowUTC . "-" . Random(100000, 999999)
+    reportPath := A_Temp . "\pdf-to-cad-" . uniqueSuffix . ".txt"
+    errPath := A_Temp . "\pdf-to-cad-" . uniqueSuffix . ".err"
+    commandLine := 'python "' . script . '" --format dwg --report "' . reportPath . '"'
+    for _, path in pdfFiles
+        commandLine .= ' "' . path . '"'
+    ; 经 cmd 收集 stderr：Python 没能写结果时（找不到 python、缺少库）也能显示原因
+    commandLine := A_ComSpec . ' /c "' . commandLine . ' 2>"' . errPath . '""'
+
+    busy := ModernPanelBusyShow("正在把 PDF 转为 CAD 图纸", pdfFiles.Length . " 个 PDF · 读取矢量线条和文字，请稍候", Chr(0xE8A5), "blue")
+    try {
+        exitCode := RunWait(commandLine, , "Hide")
+        ModernPanelBusyClose(busy)
+        report := FileExist(reportPath) ? FileRead(reportPath, "UTF-8") : ""
+        successList := []
+        failedList := []
+        for _, line in StrSplit(report, "`n", "`r") {
+            parts := StrSplit(line, "`t")
+            if (parts.Length < 3)
+                continue
+            if (parts[1] = "OK")
+                successList.Push(Map("path", parts[3], "detail", "纸面 1:1，单位 mm" . (parts.Length >= 4 ? "；" . parts[4] : "")))
+            else
+                failedList.Push(parts[2] . "`n  " . parts[3])
+        }
+        if (successList.Length + failedList.Length = 0) {
+            errText := FileExist(errPath) ? Trim(FileRead(errPath, "UTF-8"), " `r`n") : ""
+            ShowConversionError(title, "没有得到转换结果", (errText != "" ? SubStr(errText, -600) . " · " : "")
+                . "需要系统 Python 安装 PyMuPDF 和 ezdxf；转 DWG 还需要 ODA File Converter。退出代码：" . exitCode)
+        } else {
+            ShowConversionResult(title, "个 PDF", successList, failedList)
+        }
+    } catch as err {
+        ModernPanelBusyClose(busy)
+        ShowConversionError(title, "转换时出错", err.Message)
+    } finally {
+        for _, tempFile in [reportPath, errPath]
+            if FileExist(tempFile)
+                try FileDelete(tempFile)
+    }
+}
+
+; 转换类功能的完成提示：统一用柔彩风格结果卡片（ModernPanelResultShow），不用系统 MsgBox / 右下角通知。
+; successList：生成的文件路径，或 Map("path", 路径, "detail", 说明)；说明为空时显示所在文件夹。
+; failedList：“源文件路径`n  原因”格式的文字（各转换函数原有格式），或 Map("name", 名称, "detail", 原因, "state", "fail"/"skip")。
+; noun 如“个 Word 文档”，全部成功时标题为“已转换 N 个 Word 文档”。
+ShowConversionResult(title, noun, successList, failedList, verb := "已转换") {
+    entries := []
+    reveal := ""
+    for _, item in successList {
+        path := IsObject(item) ? item["path"] : item
+        SplitPath(path, &fileName, &dir)
+        detail := (IsObject(item) && item.Has("detail") && item["detail"] != "") ? item["detail"] : dir
+        entries.Push(Map("name", fileName, "detail", detail, "state", "ok"))
+        if (reveal = "")
+            reveal := path
+    }
+    skipped := 0
+    for _, item in failedList {
+        if IsObject(item) {
+            entries.Push(item)
+            if (item.Has("state") && item["state"] = "skip")
+                skipped += 1
+            continue
+        }
+        parts := StrSplit(item, "`n", "`r", 2)
+        name := Trim(parts[1])
+        if InStr(name, "\")   ; 是路径就只显示文件名
+            SplitPath(name, &name)
+        entries.Push(Map("name", name, "detail", parts.Length > 1 ? Trim(parts[2]) : "", "state", "fail"))
+    }
+    failed := failedList.Length - skipped
+    okCount := successList.Length
+    if (failedList.Length = 0)
+        headline := verb . " " . okCount . " " . noun, status := "success"
+    else if (okCount = 0 && failed > 0)
+        headline := "处理失败", status := "fail"
+    else if (failed = 0)
+        headline := "成功 " . okCount . " 个，跳过 " . skipped . " 个", status := "partial"
+    else
+        headline := "成功 " . okCount . " 个，失败 " . failed . " 个" . (skipped ? "，跳过 " . skipped . " 个" : ""), status := "partial"
+    return ModernPanelResultShow(title, headline, entries, status, reveal)
+}
+
+; 单条失败信息的结果卡片（如工具没装、找不到结果）。
+ShowConversionError(title, message, detail := "") {
+    return ModernPanelResultShow(title, "处理失败", [Map("name", message, "detail", detail, "state", "fail")], "fail")
 }
 
 RemoveFileNameText(text, deleteCount, position) {
