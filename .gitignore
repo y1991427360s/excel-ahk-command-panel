@@ -4,3 +4,5 @@
 *.lnk
 tests/benchmark-results-*.txt
 
+__pycache__/
+*.pyc
