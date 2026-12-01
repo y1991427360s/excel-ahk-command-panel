@@ -151,4 +151,98 @@ out_rows, off_a, _ = tool.expand(jitter_items, mode_a_plan, table_rows=reg_rows)
 assert len(out_rows) == len(jitter_items) * 3 and off_a == [0.0, -35.75]
 assert any(r[2] == "IA3U-909" for r in out_rows) and any(r[2] == "35kV IA段3#集电线路柜" for r in out_rows)
 
+# 坐标参照表含合并单元格（仿 35kV 开关柜对照表：5/4 行一组的母线保护与 PT、10/9 行一组的稳控与录波、整列合并的电能质量）
+segs = [("IA", 4, "1"), ("IB", 5, None), ("IIA", 4, "2"), ("IIB", 5, None),
+        ("IIIA", 4, "3"), ("IIIB", 4, None), ("IVA", 4, "4"), ("IVB", 4, None)]
+names, codes, groups = [], [], []
+for seg, count, spare in segs:
+    size = 0
+    for i in range(1, count + 1):
+        names.append(f"35kV {seg}段{i}#集电线路柜"); codes.append(f"{seg}{i}U"); size += 1
+    if spare:
+        names.append(f"35kV {spare}#备用柜"); codes.append(f"{spare}UBY"); size += 1
+    groups.append(size)
+assert sum(groups) == 38
+pitch, top = 5.0, 50000.0
+centers = [16000.0, 16060.0, 16100.0, 16150.0, 16200.0, 16240.0, 16280.0, 16330.0]
+headers = ["开关柜名称", "*", "本段母线保护柜", "本段母线PT柜", "稳控1", "稳控2", "故障录波", "电能质量"]
+
+def cell(col, row_center, text, h, jitter=0.0):
+    x = centers[col] - len(text) * h * 0.35 + jitter
+    y = top - pitch * (row_center + 1) - h / 2 + jitter * 0.05
+    return f"{x:.2f},{y:.2f} {text}"
+
+lines = [cell(c, -1, t, 2.5) for c, t in enumerate(headers)]
+for r, (n, c) in enumerate(zip(names, codes)):
+    lines.append(cell(0, r, n, 3.5, (r % 3) * 0.4))
+    lines.append(cell(1, r, c, 3.5))
+def merged(col, sizes, texts, h):
+    start = 0
+    for size, text in zip(sizes, texts):
+        lines.append(cell(col, start + (size - 1) / 2, text, h))
+        start += size
+merged(2, groups, [f"{i}#35kV母线保护柜" for i in range(1, 9)], 2.5)
+merged(3, groups, [f"35kV {i // 2 + 1}-{i % 2 + 1}#PT柜" for i in range(8)], 3.5)
+big = [groups[i] + groups[i + 1] for i in range(0, 8, 2)]
+assert big == [10, 10, 9, 9]
+merged(4, big, [f"稳控从机A{i}柜" for i in range(1, 5)], 2.5)
+merged(5, big, [f"稳控从机B{i}柜" for i in range(1, 5)], 2.5)
+merged(6, big, [f"35kV故障录波柜{i}" for i in range(1, 5)], 3.5)
+merged(7, [38], ["电能质量监测柜2"], 2.5)
+import random
+random.Random(7).shuffle(lines)
+info = {}
+mt = tool.parse_regular_table("\n".join(lines), info)
+assert mt is not None, info
+assert len(mt) == 39 and all(len(r) == 8 for r in mt), (len(mt), info)
+assert mt[0] == headers
+body = mt[1:]
+assert [r[0] for r in body] == names and [r[1] for r in body] == codes
+assert body[4][2] == "1#35kV母线保护柜" and body[5][2] == "2#35kV母线保护柜"
+assert body[29][3] == "35kV 4-1#PT柜" and body[28][3] == "35kV 3-2#PT柜" and body[25][3] == "35kV 3-2#PT柜" and body[24][3] == "35kV 3-1#PT柜"
+assert [r[4] for r in body].count("稳控从机A1柜") == 10 and body[19][4] == "稳控从机A2柜" and body[20][4] == "稳控从机A3柜"
+assert body[37][6] == "35kV故障录波柜4" and all(r[7] == "电能质量监测柜2" for r in body)
+assert "展开为 38 行 × 8 列" in info["note"], info
+
+# 合并单元格文字不居中、跨度推不出时，不瞎猜，退回原来的 AI 判断并写明原因
+bad = [cell(c, -1, t, 2.5) for c, t in enumerate(["名称", "编号", "柜"])]
+for r in range(6):
+    bad.append(cell(0, r, f"回路{r}", 3.5)); bad.append(cell(1, r, f"N{r}", 3.5))
+bad.append(cell(2, 1.3, "A柜", 3.5)); bad.append(cell(2, 4.6, "B柜", 3.5))
+info = {}
+assert tool.parse_regular_table("\n".join(bad), info) is None
+assert "跨度无法确定" in info["note"], info
+
+# 某列中间有空格（每格正好落在一行上）：按单格放，空的留空
+gap = [cell(c, -1, t, 2.5) for c, t in enumerate(["名称", "备注"])]
+for r in range(4):
+    gap.append(cell(0, r, f"回路{r}", 3.5))
+gap.append(cell(1, 1, "备注甲", 3.5))
+gt = tool.parse_regular_table("\n".join(gap), {})
+assert gt == [["名称", "备注"], ["回路0", ""], ["回路1", "备注甲"], ["回路2", ""], ["回路3", ""]], gt
+
+# 按份删行：某条电缆只用于部分份 / 不用于部分份，整行删去，下面的行上移补齐（行距取被删行与上一行的间距）
+cond_items = [(0.0, 100.0, "*柜"), (10.0, 100.0, "*-101"), (0.0, 95.0, "*柜"), (10.0, 95.0, "*-103"),
+              (0.0, 90.0, "*柜"), (10.0, 90.0, "*-107"), (0.0, 82.5, "*柜"), (10.0, 82.5, "ZL-01")]
+cond_plan = {"copies": [{"label": "A1", "vars": {"s": "A1"}}, {"label": "A2", "vars": {"s": "A2"}}],
+             "rules": [{"find": "*", "replace": "{s}"}],
+             "conditions": [{"row": r"^\*-103$", "drop_for": ["A1"]}, {"row": r"^\*-107$", "keep_regex": "1$"}],
+             "offset": [0, -100]}
+c_rows, _, _ = tool.expand(cond_items, cond_plan)
+a1 = [(y, t) for x, y, t, lab in c_rows if lab == "A1" and x == 10.0]
+a2 = [(y, t) for x, y, t, lab in c_rows if lab == "A2" and x == 10.0]
+assert a1 == [(100.0, "A1-101"), (95.0, "A1-107"), (87.5, "ZL-01")], a1
+assert a2 == [(0.0, "A2-101"), (-5.0, "A2-103"), (-12.5, "ZL-01")], a2
+assert len(cond_plan["_condition_notes"]) == 2
+no_compact = dict(cond_plan, conditions=[{"row": r"^\*-103$", "drop_for": ["A1"], "compact": False}])
+assert [(y, t) for x, y, t, lab in tool.expand(cond_items, no_compact)[0] if lab == "A1" and x == 10.0][1] == (90.0, "A1-107")
+for bad_cond, msg in [({"row": r"^\*-103$", "drop_for": ["A9"]}, "找不到"),
+                      ({"row": "^XX$", "drop_for": ["A1"]}, "没有匹配到模板"),
+                      ({"row": r"^\*-103$", "drop_for": ["A1"], "keep_for": ["A2"]}, "只能写")]:
+    try:
+        tool.expand(cond_items, dict(cond_plan, conditions=[bad_cond]))
+        raise AssertionError(bad_cond)
+    except tool.ValidationFailure as err:
+        assert msg in err.errors[0], err.errors
+
 print("OK")

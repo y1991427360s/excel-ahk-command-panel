@@ -60,6 +60,7 @@ JSON 格式（两种模式二选一，参照表规整时**优先模式 A**，输
     {"regex": "Python 正则", "replace": "含 {变量名} 的新文字，可用 \\\\1"}
   ],
   "must_not_remain": ["改完后任何一行都不允许再匹配的 Python 正则"],
+  "conditions": [],
   "offset": null,
   "notes": []
 }
@@ -73,6 +74,7 @@ JSON 格式（两种模式二选一，参照表规整时**优先模式 A**，输
     {"regex": "Python 正则", "replace": "含 {变量名} 的新文字，可用 \\\\1"}
   ],
   "must_not_remain": ["改完后任何一行都不允许再匹配的 Python 正则"],
+  "conditions": [],
   "offset": null,
   "notes": []
 }
@@ -88,7 +90,11 @@ JSON 格式（两种模式二选一，参照表规整时**优先模式 A**，输
 8. 用户要求与参照表有出入，或者看不准时，按最合理的理解写规则，并在 notes 里说明。
 9. 用户的要求可能只有一句话。这时根据表头判断对应关系：表头是 * 或 # 这类符号时，就是模板里同样的占位符；表头是名称时，替换模板里表示同一含义的文字，例如“开关柜名称”对应“35kV 风机回路进线柜+备用柜”，“本段母线保护柜”对应“1(2)#35kV母线保护柜”，“本段母线PT”对应“本段母线PT柜”里的“本段母线PT”。没有对应列的文字保持不变。
 10. 参照表的每一列都要在模板里找到要替换的地方。列名是符号时，模板里有这个符号的文字就是替换位置，哪怕只出现在个别文字里。确实用不上的列不要放进 vars，并写进 notes。
-11. 判断清楚后立即输出，不要反复推敲；不确定的写进 notes。"""
+11. 判断清楚后立即输出，不要反复推敲；不确定的写进 notes。
+12. 要求里说某条电缆（某行）“仅适用于 / 只用于 / 只有”某些份，或“不适用于 / 不用于 / 去掉”某些份时，写进 conditions，由程序删去整行（模板里同一 y 坐标的全部文字），不要写进 notes 让人手动删：
+    {"row": "匹配模板原文某一条文字的 Python 正则，如 ^\\*-103$", "keep_for": ["份名", ...]}   只在这些份里保留这一行
+    {"row": "...", "drop_for": ["份名", ...]}   在这些份里删去这一行
+    份名必须与参照表标签列（模式 A 的 label_col，模式 B 的 label）的原文完全一致；也可用 keep_regex / drop_regex 写一个匹配份名的正则。row 写替换前的模板原文。删掉的行下面的文字默认上移补齐；要求里说留空、不要上移时，在该条件里加 "compact": false。"""
 
 
 IMAGE_PROMPT = """你负责把图片里的表格逐字转写成纯文本。只输出表格本身，不要解释，不要代码块。
@@ -185,8 +191,122 @@ def rewrite_line(text, rules, variables, rule_hits):
     return "".join(part for part, _ in segments)
 
 
-def parse_regular_table(table):
-    """若参照表每行列数一致（坐标表、制表符表或 | 表格），返回二维列表 [[c0, c1, ...], ...]；否则返回 None。"""
+MERGE_SNAP_TOLERANCE = 0.35
+
+
+def group_rows_by_y(cells):
+    """cells: [(y, x, text)]，按 y 从上到下分行（容差为行距的 TABLE_ROW_TOLERANCE 倍）。返回 [(y, [cell...])]。"""
+    ys = sorted({c[0] for c in cells}, reverse=True)
+    gaps = sorted(a - b for a, b in zip(ys, ys[1:]) if a - b > 0.05)
+    pitch = gaps[len(gaps) // 2] if gaps else 1.0
+    grouped = []
+    for c in sorted(cells, key=lambda item: -item[0]):
+        if grouped and grouped[-1][0] - c[0] <= pitch * TABLE_ROW_TOLERANCE:
+            grouped[-1][1].append(c)
+        else:
+            grouped.append((c[0], [c]))
+    return grouped
+
+
+def _row_index(y, base_ys):
+    """把 y 换算成以数据行为单位的小数行号（base_ys 从上到下递减，0 为第一行），两端按相邻行距外推。"""
+    n = len(base_ys)
+    if n == 1:
+        return 0.0
+    if y >= base_ys[0]:
+        return (base_ys[0] - y) / (base_ys[0] - base_ys[1])
+    if y <= base_ys[-1]:
+        return n - 1 + (base_ys[-1] - y) / (base_ys[-2] - base_ys[-1])
+    for i in range(n - 1):
+        if base_ys[i] >= y >= base_ys[i + 1]:
+            return i + (base_ys[i] - y) / (base_ys[i] - base_ys[i + 1])
+    return 0.0
+
+
+def _snap(value):
+    r = round(value)
+    return r if abs(value - r) <= MERGE_SNAP_TOLERANCE else None
+
+
+def rebuild_merged_coord_table(cells):
+    """坐标表（QW2 的“x,y 文字”）含合并单元格时，按坐标展开成规整二维表。
+
+    思路：最上面一行是表头，定列数；所有文字的 x 按最大的若干个间隙切成同样多的列；
+    文字最多的列定数据行；其余列里，合并单元格的文字在它跨越的若干行中间，
+    从第一行往下推：跨度终点 = 2 × 中心行号 − 起点，取整后作为下一格的起点。
+    返回 (rows, 合并单元格数, 说明)；无法可靠还原时 rows 为 None，说明写原因。
+    """
+    grouped = group_rows_by_y(cells)
+    if len(grouped) < 3:
+        return None, 0, "行数太少"
+    header = sorted(grouped[0][1], key=lambda c: c[1])
+    width = len(header)
+    if width < 2:
+        return None, 0, "表头只有一列"
+    xs = sorted({c[1] for c in cells})
+    if len(xs) < width:
+        return None, 0, "文字的横坐标种类少于表头列数"
+    gaps = sorted(((xs[i + 1] - xs[i], i) for i in range(len(xs) - 1)), reverse=True)[:width - 1]
+    cuts = sorted((xs[i] + xs[i + 1]) / 2 for _, i in gaps)
+
+    def column_of(x):
+        return sum(1 for cut in cuts if x > cut)
+
+    if sorted(column_of(c[1]) for c in header) != list(range(width)):
+        return None, 0, "表头各格与按横坐标分出的列对不上"
+    body = [c for _, row in grouped[1:] for c in row]
+    columns = [[] for _ in range(width)]
+    for c in body:
+        columns[column_of(c[1])].append(c)
+    key = max(range(width), key=lambda k: len(columns[k]))
+    key_rows = group_rows_by_y(columns[key])
+    if any(len(row) != 1 for _, row in key_rows):
+        return None, 0, f"第 {key + 1} 列同一行里有多段文字"
+    base_ys = [sum(c[0] for c in row) / len(row) for _, row in key_rows]
+    n = len(base_ys)
+    if n < 2:
+        return None, 0, "数据行太少"
+    pitches = sorted(a - b for a, b in zip(base_ys, base_ys[1:]))
+    median = pitches[len(pitches) // 2]
+    if median <= 0 or any(p < median * 0.6 or p > median * 1.6 for p in pitches):
+        return None, 0, f"第 {key + 1} 列的行距不均匀，可能有空行或合并格"
+    rows = [[""] * width for _ in range(n)]
+    for _, row in key_rows:
+        rows[round(_row_index(row[0][0], base_ys))][key] = row[0][2]
+    merged = 0
+    for k in range(width):
+        if k == key or not columns[k]:
+            continue
+        col = sorted(columns[k], key=lambda c: -c[0])
+        centers = [_row_index(c[0], base_ys) for c in col]
+        spans = []
+        start = 0
+        ok = True
+        for center in centers:
+            end = _snap(2 * center - start)
+            if end is None or end < start or end > n - 1:
+                ok = False
+                break
+            spans.append((start, end))
+            start = end + 1
+        if not ok or start != n:
+            # 不能从头到尾连续覆盖：只接受每格都正好落在某一行上的情况（中间有空格）
+            singles = [_snap(center) for center in centers]
+            if any(s is None or s < 0 or s > n - 1 for s in singles) or len(set(singles)) != len(singles):
+                return None, 0, f"第 {k + 1} 列（{header[k][2]}）的合并单元格跨度无法确定"
+            spans = [(s, s) for s in singles]
+        for (a, b), c in zip(spans, col):
+            if b > a:
+                merged += 1
+            for r in range(a, b + 1):
+                rows[r][k] = c[2]
+    table = [[c[2] for c in header]] + rows
+    return table, merged, f"参照表含 {merged} 个合并单元格，已按坐标展开为 {n} 行 × {width} 列（第一行为表头）。"
+
+
+def parse_regular_table(table, info=None):
+    """若参照表每行列数一致（坐标表、制表符表或 | 表格），返回二维列表 [[c0, c1, ...], ...]；否则返回 None。
+    坐标表含合并单元格时先按坐标展开；info（dict）会写入 note 说明展开结果或无法展开的原因。"""
     text = (table or "").strip()
     if not text:
         return None
@@ -203,16 +323,14 @@ def parse_regular_table(table):
             break
         cells.append((float(m[2]), float(m[1]), m[3]))
     if all_coord and cells:
-        ys = sorted({c[0] for c in cells}, reverse=True)
-        gaps = sorted(a - b for a, b in zip(ys, ys[1:]) if a - b > 0.05)
-        pitch = gaps[len(gaps) // 2] if gaps else 1.0
-        grouped = []
-        for c in sorted(cells, key=lambda item: -item[0]):
-            if grouped and grouped[-1][0] - c[0] <= pitch * TABLE_ROW_TOLERANCE:
-                grouped[-1][1].append(c)
-            else:
-                grouped.append((c[0], [c]))
+        grouped = group_rows_by_y(cells)
         rows = [[c[2] for c in sorted(row, key=lambda item: item[1])] for _, row in grouped]
+        if len(rows) >= 2 and any(len(r) != len(rows[0]) for r in rows):
+            merged_rows, _, note = rebuild_merged_coord_table(cells)
+            if info is not None:
+                info["note"] = note if merged_rows else f"参照表列数不一致，未能按坐标展开合并单元格（{note}），改由 AI 判断，请重点核对。"
+            if merged_rows:
+                return merged_rows
     else:
         # 2) 制表符或 | 分隔表
         sep = "\t" if any("\t" in ln for ln in raw_lines) else ("|" if all("|" in ln for ln in raw_lines) else None)
@@ -261,6 +379,96 @@ def materialize_copies(plan, table_rows):
     return out
 
 
+def template_row_keys(items):
+    """把模板按 y 分行（相差 0.5 以内算同一行），返回 (每条文字的行号, 各行 y 从上到下)。"""
+    ys = sorted({item[1] for item in items}, reverse=True)
+    row_ys = []
+    for y in ys:
+        if not row_ys or row_ys[-1] - y > 0.5:
+            row_ys.append(y)
+    keys = []
+    for _, y, _ in items:
+        keys.append(min(range(len(row_ys)), key=lambda i: abs(row_ys[i] - y)))
+    return keys, row_ys
+
+
+def resolve_conditions(items, plan, copies):
+    """把 conditions 换算成每份要删的模板行号集合，并返回 (每份删行集合, 是否上移, 报告文字, 错误)。"""
+    conditions = plan.get("conditions") or []
+    labels = [str(c.get("label", "")) for c in copies]
+    keys, row_ys = template_row_keys(items)
+    drops = [set() for _ in copies]
+    compact = [True for _ in copies]
+    notes, errors = [], []
+    if not isinstance(conditions, list):
+        return drops, compact, notes, ["conditions 必须是数组。"]
+    for cond in conditions:
+        desc = json.dumps(cond, ensure_ascii=False)
+        if not isinstance(cond, dict) or not cond.get("row"):
+            errors.append(f"条件缺少 row：{desc}")
+            continue
+        try:
+            row_re = re.compile(cond["row"])
+        except re.error as err:
+            errors.append(f"条件 row 正则无效：{cond['row']}（{err}）")
+            continue
+        rows = sorted({keys[i] for i, item in enumerate(items) if row_re.search(item[2])})
+        if not rows:
+            errors.append(f"条件 row 没有匹配到模板里的任何文字：{cond['row']}")
+            continue
+        modes = [k for k in ("keep_for", "drop_for", "keep_regex", "drop_regex") if cond.get(k)]
+        if len(modes) != 1:
+            errors.append(f"条件必须且只能写 keep_for / drop_for / keep_regex / drop_regex 之一：{desc}")
+            continue
+        mode = modes[0]
+        if mode.endswith("_for"):
+            wanted = [str(v) for v in (cond[mode] if isinstance(cond[mode], list) else [cond[mode]])]
+            missing = [w for w in wanted if w not in labels]
+            if missing:
+                errors.append(f"条件里的份名在参照表里找不到：{'、'.join(missing)}（份名要与标签列原文一致）")
+                continue
+            hit = [lab in wanted for lab in labels]
+        else:
+            try:
+                lab_re = re.compile(cond[mode])
+            except re.error as err:
+                errors.append(f"条件 {mode} 正则无效：{cond[mode]}（{err}）")
+                continue
+            hit = [bool(lab_re.search(lab)) for lab in labels]
+            if not any(hit):
+                errors.append(f"条件 {mode} 没有匹配任何一份：{cond[mode]}")
+                continue
+        keep = mode.startswith("keep")
+        dropped = []
+        for n, h in enumerate(hit):
+            if h != keep:
+                drops[n].update(rows)
+                dropped.append(labels[n])
+                if cond.get("compact") is False:
+                    compact[n] = False
+        sample = "、".join(dict.fromkeys(items[i][2] for i, k in enumerate(keys) if k == rows[0]))
+        kept = len(copies) - len(dropped)
+        notes.append(f"{cond['row']}（{len(rows)} 行，如“{sample[:40]}”）：保留 {kept} 份，删去 {len(dropped)} 份"
+                     + (f"：{'、'.join(dropped)}" if 0 < len(dropped) <= 12 else ""))
+    return drops, compact, notes, errors
+
+
+def row_shifts(row_ys, dropped):
+    """删去若干行后，每行需要上移的距离：被删行占用的高度取它与上一行的间距（第一行取与下一行的间距）。"""
+    heights = []
+    for i, y in enumerate(row_ys):
+        if i > 0:
+            heights.append(row_ys[i - 1] - y)
+        else:
+            heights.append(row_ys[0] - row_ys[1] if len(row_ys) > 1 else 0.0)
+    shifts, acc = [], 0.0
+    for i in range(len(row_ys)):
+        shifts.append(acc)
+        if i in dropped:
+            acc += heights[i]
+    return shifts
+
+
 def expand(items, plan, table_rows=None):
     plan = materialize_copies(plan, table_rows)
     copies = plan.get("copies") or []
@@ -291,17 +499,24 @@ def expand(items, plan, table_rows=None):
     unused = set().union(*[set((copy.get("vars") or {}).keys()) for copy in copies]) - used_names if copies else set()
     if unused:
         errors.append(f"这些变量没有任何规则用到，模板里对应的文字没有替换：{'、'.join(sorted(unused))}")
+    drops, compact, cond_notes, cond_errors = resolve_conditions(items, plan, copies) if copies else ([], [], [], [])
+    errors.extend(cond_errors)
     if errors:
         raise ValidationFailure(errors)
+    plan["_condition_notes"] = cond_notes
 
     offset = plan.get("offset") or default_offset(items)
+    keys, row_ys = template_row_keys(items)
     rule_hits = [[0] for _ in rules]
     output = []
     for number, copy in enumerate(copies):
         variables = {key: str(value) for key, value in copy["vars"].items()}
-        for x, y, text in items:
+        shifts = row_shifts(row_ys, drops[number]) if compact[number] else [0.0] * len(row_ys)
+        for (x, y, text), key in zip(items, keys):
+            if key in drops[number]:
+                continue
             new_text = rewrite_line(text, rules, variables, rule_hits)
-            output.append((x + offset[0] * number, y + offset[1] * number, new_text, copy.get("label", "")))
+            output.append((x + offset[0] * number, y + shifts[key] + offset[1] * number, new_text, copy.get("label", "")))
 
     for index, rule in enumerate(rules):
         if rule_hits[index][0] == 0:
@@ -451,6 +666,7 @@ def _usage_meta(usage, elapsed):
     details = usage.get("output_tokens_details") or usage.get("completion_tokens_details") or {}
     return {
         "elapsed": round(elapsed, 2),
+        "input_tokens": usage.get("input_tokens", usage.get("prompt_tokens")),
         "output_tokens": usage.get("output_tokens", usage.get("completion_tokens")),
         "thinking_tokens": details.get("thinking_tokens", details.get("reasoning_tokens")),
     }
@@ -663,15 +879,7 @@ def format_table(table):
         cells.append((float(match[2]), float(match[1]), match[3]))
     if not cells:
         return table
-    ys = sorted({cell[0] for cell in cells}, reverse=True)
-    gaps = sorted(a - b for a, b in zip(ys, ys[1:]) if a - b > 0.05)
-    pitch = gaps[len(gaps) // 2] if gaps else 1.0
-    rows = []
-    for cell in sorted(cells, key=lambda item: -item[0]):
-        if rows and rows[-1][0] - cell[0] <= pitch * TABLE_ROW_TOLERANCE:
-            rows[-1][1].append(cell)
-        else:
-            rows.append((cell[0], [cell]))
+    rows = group_rows_by_y(cells)
     lines = []
     for y, row in rows:
         lines.append(f"y={y:.2f}：" + " | ".join(cell[2] for cell in sorted(row, key=lambda item: item[1])))
@@ -696,18 +904,100 @@ def build_prompt(items, table, request, table_rows=None):
             f"{table_block}\n")
 
 
+LOG_KEEP_RUNS = 30
+SUMMARY_LOG_MAX_BYTES = 2 * 1024 * 1024
+# 本次运行的 AI 往来（提示词、原始返回、耗时、出错原因），写日志用
+_AI_EXCHANGES = []
+
+
+def log_root():
+    return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "AutoHotkeyPanel"
+
+
+def write_run_log(kind, args, started, code, report_text, settings=None, plan=None, out_text=None, error=""):
+    """每次运行留一份日志：汇总一段追加到 cad-ai-text.log，输入、AI 原始返回、规则和结果存进
+    cad-ai-text-logs 下按时间建的子文件夹，只保留最近 LOG_KEEP_RUNS 次。写日志出错不影响主流程。"""
+    try:
+        root = log_root()
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(started))
+        folder = root / "cad-ai-text-logs" / stamp
+        suffix = 1
+        while folder.exists():
+            suffix += 1
+            folder = root / "cad-ai-text-logs" / f"{stamp}-{suffix}"
+        folder.mkdir(parents=True)
+
+        def save(name, text):
+            if text is not None:
+                (folder / name).write_text(text, encoding="utf-8-sig", newline="")
+
+        for name in ("template", "table", "request"):
+            path = getattr(args, name, None)
+            if path and Path(path).exists():
+                save(f"{name}.txt", read_text(path))
+        if getattr(args, "read_image", None) and Path(args.read_image).exists():
+            shutil.copyfile(args.read_image, folder / ("table-image" + Path(args.read_image).suffix))
+        for n, ex in enumerate(_AI_EXCHANGES, 1):
+            save(f"ai-{n}.txt", f"耗时 {ex.get('elapsed', 0):.1f} 秒{ex.get('usage', '')}\n"
+                 + (f"校验/解析失败：{ex['error']}\n" if ex.get("error") else "")
+                 + "\n===== 发给 AI 的提示词 =====\n" + str(ex.get("prompt", ""))
+                 + "\n\n===== AI 原始返回 =====\n" + str(ex.get("response", "")))
+        if plan is not None:
+            save("plan.json", json.dumps({k: v for k, v in plan.items() if k != "copies"}, ensure_ascii=False, indent=2))
+        save("out.txt", out_text)
+        save("report.txt", report_text)
+
+        runs = sorted((d for d in folder.parent.iterdir() if d.is_dir()), key=lambda d: d.name)
+        for old in runs[:-LOG_KEEP_RUNS]:
+            shutil.rmtree(old, ignore_errors=True)
+
+        summary = root / "cad-ai-text.log"
+        if summary.exists() and summary.stat().st_size > SUMMARY_LOG_MAX_BYTES:
+            old = summary.with_suffix(".log.old")
+            if old.exists():
+                old.unlink()
+            summary.rename(old)
+        result = {0: "成功", 1: "校验不通过", 2: "失败"}.get(code, str(code))
+        head = [ln for ln in (report_text or "").splitlines() if ln.strip() and not ln.startswith("使用 AI")]
+        lines = [f"===== {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(started))}  {kind}  {result}"
+                 f"  用时 {time.time() - started:.1f} 秒",
+                 f"AI：{describe_settings(settings) if settings else '未调用'}；AI 请求 {len(_AI_EXCHANGES)} 次"]
+        if error:
+            lines.append(f"原因：{error[:500]}")
+        lines.extend(head[:6])
+        lines.append(f"详细：{folder}")
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n\n")
+        return folder
+    except Exception:
+        return None
+
+
 def plan_with_ai(items, table, request, settings):
-    table_rows = parse_regular_table(table)
+    info = {}
+    table_rows = parse_regular_table(table, info)
     prompt = build_prompt(items, table, request, table_rows=table_rows)
     last_error = ""
     for attempt in range(2):
         try:
-            raw = ask_ai(prompt, settings, channel="text", reset=(attempt == 0))
+            exchange = {"prompt": prompt, "response": ""}
+            _AI_EXCHANGES.append(exchange)
+            t0 = time.time()
+            try:
+                raw, meta = ask_ai_ex(prompt, settings, channel="text", reset=(attempt == 0))
+            finally:
+                exchange["elapsed"] = time.time() - t0
+            exchange["response"] = raw
+            exchange["usage"] = describe_usage(meta) if isinstance(meta, dict) else ""
             plan = extract_json(raw)
             plan = materialize_copies(plan, table_rows)
+            if info.get("note"):
+                plan["notes"] = [info["note"]] + list(plan.get("notes") or [])
             return plan, expand(items, plan, table_rows=table_rows)
         except (ValueError, ValidationFailure, re.error, IndexError, TypeError, KeyError, AttributeError) as err:
             last_error = str(err)
+            if _AI_EXCHANGES:
+                _AI_EXCHANGES[-1]["error"] = last_error
             prompt = build_prompt(items, table, request, table_rows=table_rows) + f"\n上一次的规则校验没有通过：\n{last_error}\n请修正后重新输出完整 JSON。"
     raise ValidationFailure([last_error])
 
@@ -718,7 +1008,12 @@ def format_output(rows):
 
 def format_report(items, plan, rows, offset, hits):
     copies = plan["copies"]
-    lines = [f"共 {len(copies)} 份，每份 {len(items)} 行，合计 {len(rows)} 行；相邻两份偏移 {offset[0]:g},{offset[1]:g}。"]
+    lines = [f"共 {len(copies)} 份，模板 {len(items)} 行，合计 {len(rows)} 行；相邻两份偏移 {offset[0]:g},{offset[1]:g}。"]
+    cond_notes = plan.get("_condition_notes") or []
+    if cond_notes:
+        lines.append("")
+        lines.append("按份删行：")
+        lines.extend(f"- {note}" for note in cond_notes)
     notes = plan.get("notes") or []
     if notes:
         lines.append("")
@@ -751,22 +1046,33 @@ def main():
     args = parser.parse_args()
 
     report_path = Path(args.report)
+    started = time.time()
+    kind = "测试接口" if args.test else ("图片识别" if args.read_image else ("套用已有规则" if args.rules else "批量生成"))
+    state = {"settings": None, "plan": None}
+
+    def finish(code, report_text, out_text=None, error=""):
+        folder = write_run_log(kind, args, started, code, report_text, state["settings"], state["plan"], out_text, error)
+        if folder and kind != "测试接口":
+            report_text = (report_text or "") + f"\r\n\r\n本次日志：{folder}"
+        report_path.write_text(report_text, encoding="utf-8", newline="")
+        return code
+
     try:
         if args.test:
             settings = load_settings(args.config, engine_section="cad_text", engine_override=args.engine)
             if args.agy_model and settings["provider"] == "antigravity":
                 settings["model"] = args.agy_model
+            state["settings"] = settings
             answer = ask_ai("只回答 OK", settings, "你是接口连通性测试，禁止调用任何工具，只回答 OK。", channel="test", reset=True).strip()
-            report_path.write_text(f"连接成功：{describe_settings(settings)}\r\n模型回复：{answer[:100]}", encoding="utf-8", newline="")
-            return 0
+            return finish(0, f"连接成功：{describe_settings(settings)}\r\n模型回复：{answer[:100]}")
         if args.read_image:
             settings = load_settings(args.config, engine_section="cad_text", engine_override=args.engine)
+            state["settings"] = settings
             rows = clean_table(ask_image(args.read_image, settings))
             if len(rows) < 2:
                 raise RuntimeError("没有从图片里识别出表格，所选模型可能不支持图片。")
             Path(args.out).write_text("\r\n".join(rows), encoding="utf-8", newline="")
-            report_path.write_text(f"使用 AI：{describe_settings(settings)}\r\n" + table_report(rows), encoding="utf-8", newline="")
-            return 0
+            return finish(0, f"使用 AI：{describe_settings(settings)}\r\n" + table_report(rows), "\r\n".join(rows))
         template = read_text(args.template)
         items = parse_template(template)
         settings = None
@@ -779,19 +1085,19 @@ def main():
             settings = load_settings(args.config, engine_section="cad_text", engine_override=args.engine)
             if args.agy_model and settings["provider"] == "antigravity":
                 settings["model"] = args.agy_model
+            state["settings"] = settings
             plan, result = plan_with_ai(items, table, request, settings)
+        state["plan"] = plan
     except ValidationFailure as err:
-        report_path.write_text("校验没有通过，未生成结果：\r\n" + "\r\n".join(err.errors), encoding="utf-8")
-        return 1
+        return finish(1, "校验没有通过，未生成结果：\r\n" + "\r\n".join(err.errors), error="；".join(err.errors))
     except Exception as err:
-        report_path.write_text(f"处理失败：{err}", encoding="utf-8")
-        return 2
+        return finish(2, f"处理失败：{err}", error=str(err))
 
     rows, offset, hits = result
-    Path(args.out).write_text(format_output(rows), encoding="utf-8", newline="")
+    out_text = format_output(rows)
+    Path(args.out).write_text(out_text, encoding="utf-8", newline="")
     used = f"使用 AI：{describe_settings(settings)}\r\n" if settings else ""
-    report_path.write_text(used + format_report(items, plan, rows, offset, hits), encoding="utf-8", newline="")
-    return 0
+    return finish(0, used + format_report(items, plan, rows, offset, hits), out_text)
 
 
 if __name__ == "__main__":
