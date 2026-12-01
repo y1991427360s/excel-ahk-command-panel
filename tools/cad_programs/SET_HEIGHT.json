@@ -1,0 +1,13 @@
+{
+  "name": "SET_HEIGHT",
+  "kind": "builtin",
+  "order": 40,
+  "title": "修改字高",
+  "description": "把筛选出的文字字高改成指定值。",
+  "prompt": "{\"height\": 正数}",
+  "examples": [
+    "字高改 3"
+  ],
+  "modify": true,
+  "confirm": false
+}

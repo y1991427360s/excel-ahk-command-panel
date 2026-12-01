@@ -1,0 +1,13 @@
+{
+  "name": "DELETE",
+  "kind": "builtin",
+  "order": 120,
+  "title": "删除对象",
+  "description": "删除筛选出的对象（执行前必须二次确认）。",
+  "prompt": "{}",
+  "examples": [
+    "删除红色的线"
+  ],
+  "modify": true,
+  "confirm": true
+}

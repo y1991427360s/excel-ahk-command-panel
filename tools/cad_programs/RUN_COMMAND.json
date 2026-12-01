@@ -1,0 +1,13 @@
+{
+  "name": "RUN_COMMAND",
+  "kind": "builtin",
+  "order": 20,
+  "title": "选中并执行 CAD/插件命令",
+  "description": "先选中筛选出的对象，再调用一个 CAD 原生命令或插件命令。",
+  "prompt": "{\"command\": \"CAD或插件命令名\"}。当用户直接提到 CAD 或中望插件命令名（例如 ZUO 左对齐、YOU 右对齐、SHANG 上对齐、XIA 下对齐、ZHONG 居中对齐、H 等距排列、T 统一文字样式、Z0 Z坐标归零、WI 改宽比、TJK 统计同名块等，或任何“然后用 XXX / 执行 XXX”）时，一律用 RUN_COMMAND，command 填大写命令名（如 \"ZUO\"）；用户描述的操作只有下方“插件命令清单”里的某个命令能做到时，也用 RUN_COMMAND 调用它。禁止输出 QUIT/CLOSE/SAVE/EXPORT/PLOT/LAYDEL/UNDO/SHELL/NETLOAD 等系统或文件命令。",
+  "examples": [
+    "选中青色的字然后用ZUO"
+  ],
+  "modify": false,
+  "confirm": false
+}

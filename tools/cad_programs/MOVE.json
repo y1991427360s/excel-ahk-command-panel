@@ -1,0 +1,13 @@
+{
+  "name": "MOVE",
+  "kind": "builtin",
+  "order": 90,
+  "title": "平移对象",
+  "description": "把筛选出的对象平移指定距离。",
+  "prompt": "{\"dx\": 数值, \"dy\": 数值}（向右 dx>0，向左 dx<0，向上 dy>0，向下 dy<0）",
+  "examples": [
+    "红色的字向上移 2"
+  ],
+  "modify": true,
+  "confirm": false
+}

@@ -1,0 +1,13 @@
+{
+  "name": "SELECT",
+  "kind": "builtin",
+  "order": 10,
+  "title": "高亮选中对象",
+  "description": "只把筛选出的对象在 CAD 里选中高亮，不做修改。",
+  "prompt": "{}",
+  "examples": [
+    "选中青色的字"
+  ],
+  "modify": false,
+  "confirm": false
+}

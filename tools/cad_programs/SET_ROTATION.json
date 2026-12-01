@@ -1,0 +1,29 @@
+{
+  "name": "SET_ROTATION",
+  "kind": "lisp",
+  "order": 200,
+  "title": "修改文字旋转角度",
+  "description": "把筛选出的单行/多行文字旋转角度统一改成指定度数（0 为水平，90 为竖排，逆时针为正）。",
+  "params": {
+    "angle": {
+      "type": "number",
+      "label": "角度",
+      "desc": "单位度，逆时针为正",
+      "min": -360,
+      "max": 360
+    }
+  },
+  "examples": [
+    "把文字旋转角度改为 0",
+    "选中的字都转成竖排"
+  ],
+  "force_types": [
+    "TEXT",
+    "MTEXT"
+  ],
+  "modify": true,
+  "confirm": false,
+  "locals": [
+    "_rad"
+  ]
+}

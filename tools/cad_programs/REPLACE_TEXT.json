@@ -1,0 +1,13 @@
+{
+  "name": "REPLACE_TEXT",
+  "kind": "builtin",
+  "order": 100,
+  "title": "查找替换文字",
+  "description": "在筛选出的文字里查找替换。",
+  "prompt": "{\"replacements\": [{\"search\": \"旧文字\", \"replace\": \"新文字\"}]}（删除某文字时 replace 为 \"\"）",
+  "examples": [
+    "把 1ZK 换成 2ZK"
+  ],
+  "modify": true,
+  "confirm": false
+}

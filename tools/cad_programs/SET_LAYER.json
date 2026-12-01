@@ -1,0 +1,13 @@
+{
+  "name": "SET_LAYER",
+  "kind": "builtin",
+  "order": 60,
+  "title": "修改图层",
+  "description": "把筛选出的对象移到指定的已有图层。",
+  "prompt": "{\"layer\": \"目标图层名\"}",
+  "examples": [
+    "把红色的线放到 0 层"
+  ],
+  "modify": true,
+  "confirm": false
+}

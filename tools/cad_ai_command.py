@@ -32,8 +32,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cad_ai_select as sel_mod  # noqa: E402
 import cad_ai_text as base  # noqa: E402
 import cad_cmd_library as cmd_lib  # noqa: E402
+import cad_plugin_commands as plugin_mod  # noqa: E402
+import cad_programs as prog_mod  # noqa: E402
 
-ALLOWED_ACTIONS = {
+# 内置动作（执行代码在本文件）；说明文字统一放在 tools/cad_programs/<名称>.json。
+# 指令集里的模板型小程序（kind=lisp）在运行时并入，见 programs() / allowed_actions()。
+BUILTIN_ACTIONS = {
     "SELECT",
     "RUN_COMMAND",
     "SET_COLOR",
@@ -48,6 +52,44 @@ ALLOWED_ACTIONS = {
     "DELETE",
     "NONE",
 }
+ALLOWED_ACTIONS = BUILTIN_ACTIONS
+
+
+def programs():
+    """读取指令集（tools/cad_programs），返回 {名称: 规格}，按文件修改时间缓存。"""
+    return prog_mod.load_programs(BUILTIN_ACTIONS - {"NONE"})
+
+
+def allowed_actions():
+    return set(programs()) | {"NONE"}
+
+
+def lisp_program(action):
+    spec = programs().get(action)
+    return spec if spec and spec["kind"] == "lisp" else None
+
+
+def is_direct_modify(action):
+    if action in DIRECT_MODIFY_ACTIONS:
+        return True
+    spec = lisp_program(action)
+    return bool(spec and spec["modify"])
+
+
+def action_label(action):
+    if action in ACTION_LABELS:
+        return ACTION_LABELS[action]
+    spec = programs().get(action)
+    return spec["title"] if spec else action
+
+
+def program_locals():
+    out = []
+    for spec in programs().values():
+        for loc in spec["locals"]:
+            if loc not in out:
+                out.append(loc)
+    return (" " + " ".join(out)) if out else ""
 
 ALIGN_TO_PLUGIN_CMD = {
     "LEFT": "ZUO",
@@ -219,7 +261,7 @@ SIDE_LABELS = {"LEFT": "左侧", "RIGHT": "右侧", "UP": "上侧", "DOWN": "下
 FULL_DRAWING_KEYWORDS = ("全图", "整张图", "整图", "整个图", "全部图纸", "当前空间", "模型空间")
 DXF_WILDCARD_CHARS = set(",#@.~[]`?*")
 
-SYSTEM_PROMPT = """你是 CAD（中望 CAD / AutoCAD）操作指令解析助手。用户用一句中文或英文描述想对图纸做的操作，你只输出一个合法 JSON 指令单，由程序校验后执行。只输出 JSON，不要代码块，不要多余解释。
+_PROMPT_TEMPLATE = """你是 CAD（中望 CAD / AutoCAD）操作指令解析助手。用户用一句中文或英文描述想对图纸做的操作，你只输出一个合法 JSON 指令单，由程序校验后执行。只输出 JSON，不要代码块，不要多余解释。
 
 单步指令 JSON 结构（只有一个动作时使用）：
 {
@@ -228,6 +270,7 @@ SYSTEM_PROMPT = """你是 CAD（中望 CAD / AutoCAD）操作指令解析助手�
   "filter": {
     "types": ["TEXT", "MTEXT"],
     "colors": [4],
+    "not_colors": [],
     "layers": [],
     "text_contains": "",
     "text_prefix": [],
@@ -236,7 +279,7 @@ SYSTEM_PROMPT = """你是 CAD（中望 CAD / AutoCAD）操作指令解析助手�
     "text_not_contains": [],
     "height": null
   },
-  "action": "SELECT | RUN_COMMAND | SET_COLOR | SET_HEIGHT | SET_WIDTH | SET_LAYER | ALIGN | ARRANGE | MOVE | REPLACE_TEXT | LINE_EDIT | DELETE | NONE",
+  "action": "__ACTIONS__",
   "params": {},
   "notes": []
 }
@@ -277,26 +320,17 @@ SYSTEM_PROMPT = """你是 CAD（中望 CAD / AutoCAD）操作指令解析助手�
 规则：
 1. action 只能从上述白名单选一个；如果整体需求无法用白名单表达（如需要分组、量词等复杂正则表达式筛选），返回单步格式且 action="NONE"（不要使用 steps），在 summary 和 notes 里说明原因。多步模式下 steps 数量为 2~10 步，且每一步的 action 都不能为 "NONE"。
 2. 不要把“先选中再操作”拆成两步（如“选中青色字上对齐”只需 1 步 ALIGN 即可，无需先 SELECT）。
-3. 多步指令的 scope 写在顶层并作用于所有步骤；在 "selection" 模式下，每一步都会从最初预选的对象集合中按各自 filter 筛选执行。后续步骤会看到前面步骤修改后的图纸状态：对同一批对象同时改多个属性时（如“把青色文字改成黄色并把字高改 3”），先放不改变筛选条件的步骤（先 SET_HEIGHT 再 SET_COLOR），或按修改后的新条件筛选。
+3. 多步指令中某一步要作用于“上一步命中的同一批对象”时（例如“把青色文字改成白色，再把它们字高改 3”“选中红色的字，再把这些字左对齐”），该步 filter 写 {"from_previous": true}，还可以再加其他条件进一步缩小范围；第 1 步不能用 from_previous。用了 from_previous 就不必为了避开前一步的修改去调整步骤顺序。
+   多步指令的 scope 写在顶层并作用于所有步骤；在 "selection" 模式下，每一步都会从最初预选的对象集合中按各自 filter 筛选执行。后续步骤会看到前面步骤修改后的图纸状态：对同一批对象同时改多个属性时（如“把青色文字改成黄色并把字高改 3”），先放不改变筛选条件的步骤（先 SET_HEIGHT 再 SET_COLOR），或按修改后的新条件筛选。
 4. AutoCAD / 中望常用 ACI 颜色编号：1=红，2=黄，3=绿，4=青，5=蓝，6=品红/紫，7=白，8=灰，256=随层(ByLayer)。
+   - filter.colors 为“只选这些颜色”；filter.not_colors 为“排除这些颜色”（对象实际显示颜色等于其中任一就不选，随层对象按图层颜色判断）。用户说“除了红色的 / 不是红色的 / 红色以外 / 非红色 / 其他颜色都”时写 not_colors [1]，例如“除了红色的，其他都改成白色”写单步 {"filter": {"types": [], "not_colors": [1]}, "action": "SET_COLOR", "params": {"color_index": 7}}，不要返回 NONE。
 5. filter.types 常用值："TEXT"、"MTEXT"、"LINE"、"LWPOLYLINE"、"POLYLINE"、"CIRCLE"、"ARC"、"INSERT"、"DIMENSION"、"HATCH"。用户说“字/文字/文本”时写 ["TEXT", "MTEXT"]；说“直线”写 ["LINE"]；说“线”写 ["LINE", "LWPOLYLINE", "POLYLINE"]；不限类型时留空数组 []。
 6. scope 选择原则（非常重要！）：
    - 如果上下文显示“当前 CAD 预选对象 > 0”，且用户**没有**明确说“全图 / 整张图 / 模型空间”，scope 必须写 "selection"！严禁忽略用户已经框选的对象去扫全图。
    - 只有当“当前 CAD 预选对象 == 0”，或者用户明确说了“全图 / 整张图”时，才写 "space"。
    - 拿不准时写 "auto"（程序会在有预选时优先用预选，无预选时用当前空间）。
-7. 各 action 的 params 要求：
-   - SELECT: {}
-   - RUN_COMMAND: {"command": "CAD或插件命令名"}。当用户直接提到 CAD 或中望插件命令名（例如 ZUO 左对齐、YOU 右对齐、SHANG 上对齐、XIA 下对齐、ZHONG 居中对齐、H 等距排列、T 统一文字样式、Z0 Z坐标归零、WI 改宽比、TJK 统计同名块等，或任何“然后用 XXX / 执行 XXX”）时，一律用 RUN_COMMAND，command 填大写命令名（如 "ZUO"）。禁止输出 QUIT/CLOSE/SAVE/EXPORT/PLOT/LAYDEL/UNDO/SHELL/NETLOAD 等系统或文件命令。
-   - SET_COLOR: {"color_index": 1~256 的整数}
-   - SET_HEIGHT: {"height": 正数}
-   - SET_WIDTH: {"width_factor": 正数}
-   - SET_LAYER: {"layer": "目标图层名"}
-   - ALIGN: {"direction": "LEFT" | "RIGHT" | "TOP" | "BOTTOM" | "CENTER"}（程序会自动限定文字类型并调用插件 ZUO/YOU/SHANG/XIA/ZHONG 命令）
-   - ARRANGE: {"spacing": 正数，未说明则 5}
-   - MOVE: {"dx": 数值, "dy": 数值}（向右 dx>0，向左 dx<0，向上 dy>0，向下 dy<0）
-   - REPLACE_TEXT: {"replacements": [{"search": "旧文字", "replace": "新文字"}]}（删除某文字时 replace 为 ""）
-   - LINE_EDIT: {"mode": "EXTEND" | "SHORTEN", "side": "LEFT" | "RIGHT" | "UP" | "DOWN", "distance": 正数}
-   - DELETE: {}
+7. 各 action 的 params 要求（内置动作优先；指令集小程序同样可以用在 steps 里）：
+__PARAMS__
 8. filter.height 可以是单个正数（匹配该字高）或 [min, max] 范围，不需要则填 null。
 9. 文字内容筛选（只作用于 TEXT/MTEXT，比较时不区分大小写、忽略 MTEXT 格式码和首尾空格）：
    - text_contains：包含某段文字（单个字符串）。
@@ -309,6 +343,60 @@ SYSTEM_PROMPT = """你是 CAD（中望 CAD / AutoCAD）操作指令解析助手�
    - 电力图纸里“ABC 的文字 / A、B、C 相 / ABC 三相”一般指含 A 或 B 或 C 任一相别的文字（如 2UT-A441、1UIIB-C421、A640I-B），不是字面连续的“ABC”：写 text_wildcard ["*A*", "*B*", "*C*"]，不要写 text_contains "ABC"；只有用户明确说“包含 ABC 这串字”时才用 text_contains。“不选 N 的 / 不要 N 相”写 text_not_contains ["N"]。
 10. 不要编造不存在的字段或动作。
 """
+
+
+def build_base_prompt():
+    """由指令集（tools/cad_programs）生成 AI 说明：可用动作清单与各动作参数格式。"""
+    progs = programs()
+    names = list(progs) + ["NONE"]
+    lines = []
+    for name, spec in progs.items():
+        if spec["kind"] == "builtin":
+            lines.append(f"   - {name}: {spec['prompt']}")
+        else:
+            ex = "；例：" + "、".join(f"“{x}”" for x in spec["examples"][:3]) if spec["examples"] else ""
+            ft = f"（只作用于 {'/'.join(spec['force_types'])}）" if spec["force_types"] else ""
+            lines.append(f"   - {name}: {prog_mod.param_prompt(spec)}。{spec['title']}：{spec['description']}{ft}{ex}")
+    return _PROMPT_TEMPLATE.replace("__ACTIONS__", " | ".join(names)).replace("__PARAMS__", "\n".join(lines))
+
+
+PLUGIN_PROMPT_LIMIT = 25
+
+
+PLUGIN_FULL_DESC_LIMIT = 40
+
+
+def build_system_prompt(instruction="", full=False):
+    """基础说明 + 插件命令清单（来自插件命令索引，自动登记）。
+    full=False 只附按本次指令挑出的相关命令；full=True 附全部命令（说明截短），用于 AI 先答“不支持”后的重问。"""
+    prompt = build_base_prompt()
+    try:
+        cmds = plugin_mod.load_commands()
+        if full:
+            picked = [c for n, c in sorted(cmds.items()) if n not in FORBIDDEN_COMMANDS]
+        else:
+            picked = plugin_mod.pick_relevant(cmds, instruction, limit=PLUGIN_PROMPT_LIMIT, exclude=FORBIDDEN_COMMANDS)
+    except Exception:  # 插件目录不可用时不影响解析
+        picked = []
+    if picked:
+        rows = "\n".join(plugin_mod.prompt_row(c, PLUGIN_FULL_DESC_LIMIT if full else 0) for c in picked)
+        head = ("全部插件命令清单（从用户的插件命令索引自动登记；名称：功能，说明过长已截短）"
+                if full else "插件命令清单（从用户的插件命令索引自动登记，按本次指令挑出相关的；名称：功能）")
+        prompt += (
+            f"11. {head}：\n"
+            + rows
+            + "\n   内置动作或指令集小程序能做到的优先用它们（可一次撤销、结果可核对）；只有清单里的插件命令才能做到时，"
+            "用 RUN_COMMAND 调用，command 填清单里的命令名。标【需交互】的命令运行后要用户在 CAD 里继续点选或输入，"
+            "只能放在 steps 的最后一步（或单步使用）。不要调用清单和上文都没有出现过的命令名。\n"
+        )
+    return prompt
+
+
+def plugin_is_interactive(cmd):
+    try:
+        return plugin_mod.is_interactive(normalize_cmd_base(cmd))
+    except Exception:
+        return False
 
 
 def write_text(path, text):
@@ -338,6 +426,9 @@ def is_step_confirm_required(step):
     """DELETE 以及任何不在人工精选安全白名单内的 RUN_COMMAND 均强制二次确认（退出码 3）。"""
     action = str(step.get("action") or "").upper()
     if action == "DELETE":
+        return True
+    spec = lisp_program(action)
+    if spec and spec["confirm"]:
         return True
     if action == "RUN_COMMAND":
         cmd = (step.get("params") or {}).get("command") or ""
@@ -616,7 +707,7 @@ def _validate_step(raw_step, allow_none=False):
     if not isinstance(raw_step, dict):
         raise ValueError("指令步骤必须是 JSON 对象。")
     action = str(raw_step.get("action") or "").strip().upper()
-    if action not in ALLOWED_ACTIONS:
+    if action not in allowed_actions():
         raise SafetyRejectionError(f"不在白名单内的指令动作：{action or '（空）'}")
     if not allow_none and action == "NONE":
         raise ValueError("多步指令的每一步动作都必须明确，不能为 NONE。")
@@ -639,6 +730,9 @@ def _validate_step(raw_step, allow_none=False):
     types = normalize_types(raw_filter.get("types") or [])
     if action == "ALIGN":
         types = ["TEXT", "MTEXT"]
+    prog_spec = lisp_program(action)
+    if prog_spec and prog_spec["force_types"]:
+        types = [t for t in types if t in prog_spec["force_types"]] or list(prog_spec["force_types"])
 
     raw_colors = raw_filter.get("colors") or []
     if isinstance(raw_colors, (int, str)):
@@ -648,6 +742,17 @@ def _validate_step(raw_step, allow_none=False):
         aci = parse_color_value(c)
         if aci not in colors:
             colors.append(aci)
+
+    raw_not_colors = raw_filter.get("not_colors") or raw_filter.get("exclude_colors") or []
+    if isinstance(raw_not_colors, (int, str)):
+        raw_not_colors = [raw_not_colors]
+    not_colors = []
+    for c in raw_not_colors:
+        aci = parse_color_value(c)
+        if aci not in not_colors:
+            not_colors.append(aci)
+    if colors and not_colors and set(colors) <= set(not_colors):
+        raise ValueError("颜色筛选互相矛盾：要选的颜色全部被排除了。")
 
     raw_layers = raw_filter.get("layers") or []
     if isinstance(raw_layers, str):
@@ -673,8 +778,10 @@ def _validate_step(raw_step, allow_none=False):
             raise ValueError(f"筛选字高格式无效：{raw_height}")
 
     flt = {
+        "from_previous": bool(raw_filter.get("from_previous")) and raw_filter.get("from_previous") not in ("false", "0"),
         "types": types,
         "colors": colors,
+        "not_colors": not_colors,
         "layers": layers,
         "text_contains": text_contains,
         "text_prefix": text_prefix,
@@ -770,7 +877,10 @@ def _validate_step(raw_step, allow_none=False):
         params["side"] = side
         params["distance"] = dist
 
-    summary = str(raw_step.get("summary") or "").strip() or ACTION_LABELS.get(action, action)
+    if prog_spec:
+        params = prog_mod.validate_params(prog_spec, raw_params, parse_color_value)
+
+    summary = str(raw_step.get("summary") or "").strip() or action_label(action)
     return {
         "summary": summary,
         "filter": flt,
@@ -809,6 +919,11 @@ def validate_and_normalize_plan(raw, forced_scope="auto", instruction="", has_se
             if len(raw_steps) > MAX_STEPS:
                 raise ValueError(f"多步指令最多支持 {MAX_STEPS} 步，当前为 {len(raw_steps)} 步。")
             norm_steps = [_validate_step(st, allow_none=False) for st in raw_steps]
+            norm_steps[0]["filter"]["from_previous"] = False
+            for k, st in enumerate(norm_steps[:-1], 1):
+                if st["action"] == "RUN_COMMAND" and plugin_is_interactive(st["params"]["command"]):
+                    raise ValueError(
+                        f"第 {k} 步的插件命令 {st['params']['command']} 需要在 CAD 里继续点选或输入，只能放在最后一步。")
             if len(norm_steps) == 1:
                 only = norm_steps[0]
                 top_summary = str(raw.get("summary") or "").strip() or only["summary"]
@@ -830,6 +945,7 @@ def validate_and_normalize_plan(raw, forced_scope="auto", instruction="", has_se
             }
 
     step = _validate_step(raw, allow_none=True)
+    step["filter"]["from_previous"] = False
     return {
         "summary": step["summary"],
         "scope": scope,
@@ -842,8 +958,10 @@ def validate_and_normalize_plan(raw, forced_scope="auto", instruction="", has_se
 
 def has_filter_conditions(flt):
     return bool(
-        flt.get("types")
+        flt.get("from_previous")
+        or flt.get("types")
         or flt.get("colors")
+        or flt.get("not_colors")
         or flt.get("layers")
         or flt.get("text_contains")
         or flt.get("text_prefix")
@@ -869,10 +987,14 @@ def resolve_effective_scope(plan, has_selection):
 
 def _format_filter_text(flt):
     conds = []
+    if flt.get("from_previous"):
+        conds.append("沿用上一步命中的对象")
     if flt.get("types"):
         conds.append("类型=" + "/".join(flt["types"]))
     if flt.get("colors"):
         conds.append("颜色=" + "、".join(color_label(c) for c in flt["colors"]))
+    if flt.get("not_colors"):
+        conds.append("排除颜色=" + "、".join(color_label(c) for c in flt["not_colors"]))
     if flt.get("layers"):
         conds.append("图层=" + "、".join(flt["layers"]))
     if flt.get("text_contains"):
@@ -904,9 +1026,23 @@ def _format_filter_text(flt):
 def _format_action_text(step):
     action = step["action"]
     p = step["params"]
-    act_desc = ACTION_LABELS.get(action, action)
+    act_desc = action_label(action)
+    prog_spec = lisp_program(action)
+    if prog_spec:
+        act_desc += prog_mod.format_params(prog_spec, p)
+        if prog_spec["confirm"]:
+            act_desc += "（需二次确认）"
+        return act_desc
     if action == "RUN_COMMAND":
         act_desc += f" → {p['command']}"
+        try:
+            plug = plugin_mod.load_commands().get(normalize_cmd_base(p["command"]))
+        except Exception:
+            plug = None
+        if plug and plug.get("desc"):
+            act_desc += f"（{plug['desc']}）"
+        if plug and plug.get("interactive"):
+            act_desc += "【需在 CAD 中继续点选或输入】"
         if is_step_confirm_required(step):
             act_desc += "（不在安全白名单内，需二次确认）"
     elif action == "SET_COLOR":
@@ -1018,6 +1154,7 @@ def build_capture_lisp(out_file):
 def _build_filter_args(flt):
     types_upper = [t.upper() for t in flt["types"]]
     colors = [int(c) for c in flt["colors"]]
+    not_colors = [int(c) for c in flt.get("not_colors") or []]
     exact_layers = [x.upper() for x in flt["layers"] if "*" not in x and "?" not in x]
     wild_layers = [escape_wcmatch_keep_wildcards(x.upper()) for x in flt["layers"] if "*" in x or "?" in x]
     text_contains = flt["text_contains"].upper()
@@ -1038,7 +1175,7 @@ def _build_filter_args(flt):
     if flt["layers"] and all(not (set(x) & DXF_WILDCARD_CHARS) for x in flt["layers"]):
         dxf_filter_parts.append(f'(cons 8 {lisp_str(",".join(flt["layers"]))})')
     ssget_x_expr = f'(ssget "_X" (list {" ".join(dxf_filter_parts)}))'
-    return types_upper, colors, exact_layers, wild_layers, text_contains, text_patterns, exclude_patterns, h_min, h_max, ssget_x_expr
+    return types_upper, colors, not_colors, exact_layers, wild_layers, text_contains, text_patterns, exclude_patterns, h_min, h_max, ssget_x_expr
 
 
 def _build_action_body(action, params, count_only=False, wrap_undo=True):
@@ -1048,6 +1185,17 @@ def _build_action_body(action, params, count_only=False, wrap_undo=True):
         return """
       (setq _done (length _matched))
       (setq _msg (strcat "COUNT|" (itoa _done)))
+"""
+    prog_spec = lisp_program(action)
+    if prog_spec:
+        body = prog_mod.render_lisp(prog_spec, params, lisp_str, lisp_num)
+        body = "\n".join("      " + ln if ln.strip() else ln for ln in body.splitlines())
+        u0 = undo_start if prog_spec["modify"] else ""
+        u1 = undo_end if prog_spec["modify"] else ""
+        return f"""
+      {u0}      ;; 指令集小程序 {prog_spec['name']}（{prog_spec['file']}）
+{body}
+      {u1}      (setq _msg (strcat "OK|" (itoa _done) "|" (itoa _skip)))
 """
     if action in ("SELECT", "RUN_COMMAND", "ALIGN"):
         return """
@@ -1327,7 +1475,7 @@ def _lisp_common_helpers(out_file):
     )
     _res
   )
-  (defun _aicmd:filter (_src _lcols _want-types _want-colors _want-exact-layers _want-wild-layers _want-sub _want-pats _want-xpats _hmin _hmax
+  (defun _aicmd:filter (_src _lcols _want-types _want-colors _not-colors _want-exact-layers _want-wild-layers _want-sub _want-pats _want-xpats _hmin _hmax
                         / _scanned _matched _i _e _ed _ok _tp _layu _lm _rc _ec _cm _hh _pt _pm)
     (setq _scanned (if _src (sslength _src) 0) _matched nil _i 0)
     (while (< _i _scanned)
@@ -1362,6 +1510,17 @@ def _lisp_common_helpers(out_file):
                   (if (if (= _wc 256) (= _rc 256) (= _ec _wc)) (setq _cm T))
                 )
                 (if (not _cm) (setq _ok nil))
+              )
+            )
+          )
+          (if (and _ok _not-colors (not (assoc 420 _ed)))
+            (progn
+              ;; 排除颜色：按实际显示颜色（随层取图层色）判断，命中任一即排除；真彩色对象不按 ACI 排除
+              (setq _rc (cdr (assoc 62 _ed)))
+              (if (null _rc) (setq _rc 256))
+              (setq _ec (if (= _rc 256) (cond ((cdr (assoc (strcase (cdr (assoc 8 _ed))) _lcols))) (T 7)) _rc))
+              (foreach _wc _not-colors
+                (if (and _ok (if (= _wc 256) (= _rc 256) (= _ec _wc))) (setq _ok nil))
               )
             )
           )
@@ -1406,6 +1565,11 @@ def _lisp_common_helpers(out_file):
     )
     (reverse _matched)
   )
+  (defun _aicmd:list->ss (_lst / _ss)
+    (setq _ss (ssadd))
+    (foreach _e _lst (if (and _e (entget _e)) (ssadd _e _ss)))
+    (if (> (sslength _ss) 0) _ss nil)
+  )
   (defun _aicmd:write-result (_line / _f)
     (setq _f (open {lisp_path(out_file)} "w"))
     (if _f
@@ -1426,17 +1590,24 @@ def _lisp_common_helpers(out_file):
   )"""
 
 
+def _source_ss_code(flt, eff_scope, ssget_x_expr):
+    """本步的候选集合：沿用上一步命中（*aicmd:prev*），或当前预选，或当前空间。"""
+    if flt.get("from_previous"):
+        return '(setq _src (_aicmd:list->ss *aicmd:prev*))'
+    if eff_scope == "selection":
+        return '(setq _src (if *aicmd:ss* *aicmd:ss* (ssget "_I")))'
+    return f'(setq _src {ssget_x_expr})'
+
+
 def build_exec_lisp(plan, eff_scope, out_file, count_only=False):
     """根据白名单校验后的单步 plan（或 step）生成 CAD 进程内原生执行 LISP，含局部 *error* 与 UndoMark 兜底。
     当 count_only=True 时只做过滤计数、不修改任何图元，返回 COUNT|<matched>|<scanned>|<matched>。
     """
-    types_upper, colors, exact_layers, wild_layers, text_contains, text_patterns, exclude_patterns, h_min, h_max, ssget_x_expr = _build_filter_args(plan["filter"])
+    types_upper, colors, not_colors, exact_layers, wild_layers, text_contains, text_patterns, exclude_patterns, h_min, h_max, ssget_x_expr = _build_filter_args(plan["filter"])
     action_body = _build_action_body(plan["action"], plan["params"], count_only=count_only, wrap_undo=True)
-    source_ss_code = (
-        '(setq _src (if *aicmd:ss* *aicmd:ss* (ssget "_I")))'
-        if eff_scope == "selection"
-        else f'(setq _src {ssget_x_expr})'
-    )
+    source_ss_code = _source_ss_code(plan["filter"], eff_scope, ssget_x_expr)
+    # 记住本步命中的对象，供后续“沿用上一步对象”的步骤使用；只计数预检不覆盖
+    remember_code = "" if count_only else "(setq *aicmd:prev* _matched)"
 
     return f"""(progn
   (vl-load-com)
@@ -1444,7 +1615,7 @@ def build_exec_lisp(plan, eff_scope, out_file, count_only=False):
   (defun _aicmd:main (/ *error* _undo-open _doc _lcols
                         _src _scanned _matched _ed
                         _done _skip _msg _sel _p0 _p1 _pairs _obj _old _new _pr
-                        _items _bb _sorted _bx _btop _idx _dx _dy _sp _ep _len _ux _uy _d)
+                        _items _bb _sorted _bx _btop _idx _dx _dy _sp _ep _len _ux _uy _d{program_locals()})
     (setq _undo-open nil)
     (defun *error* (_err)
       (if (and _undo-open _doc)
@@ -1460,7 +1631,8 @@ def build_exec_lisp(plan, eff_scope, out_file, count_only=False):
     (setq _lcols (_aicmd:lay-colors))
     {source_ss_code}
     (setq _scanned (if _src (sslength _src) 0))
-    (setq _matched (_aicmd:filter _src _lcols {lisp_list_str(types_upper)} {lisp_list_int(colors)} {lisp_list_str(exact_layers)} {lisp_list_str(wild_layers)} {lisp_str(text_contains)} {lisp_list_str(text_patterns)} {lisp_list_str(exclude_patterns)} {lisp_num(h_min)} {lisp_num(h_max)}))
+    (setq _matched (_aicmd:filter _src _lcols {lisp_list_str(types_upper)} {lisp_list_int(colors)} {lisp_list_int(not_colors)} {lisp_list_str(exact_layers)} {lisp_list_str(wild_layers)} {lisp_str(text_contains)} {lisp_list_str(text_patterns)} {lisp_list_str(exclude_patterns)} {lisp_num(h_min)} {lisp_num(h_max)}))
+    {remember_code}
     (setq _done 0 _skip 0 _msg "")
     (if (null _matched)
       (setq _msg "EMPTY|0|0")
@@ -1481,18 +1653,15 @@ def build_multi_exec_lisp(steps, eff_scope, out_file):
     """为纯属性/几何修改类多步指令生成单次 LISP：全过程包在单个 UndoMark 与局部 *error* 内，一次 U 全部恢复。"""
     step_blocks = []
     for idx, step in enumerate(steps, 1):
-        types_upper, colors, exact_layers, wild_layers, text_contains, text_patterns, exclude_patterns, h_min, h_max, ssget_x_expr = _build_filter_args(step["filter"])
-        source_ss_code = (
-            '(setq _src (if *aicmd:ss* *aicmd:ss* (ssget "_I")))'
-            if eff_scope == "selection"
-            else f'(setq _src {ssget_x_expr})'
-        )
+        types_upper, colors, not_colors, exact_layers, wild_layers, text_contains, text_patterns, exclude_patterns, h_min, h_max, ssget_x_expr = _build_filter_args(step["filter"])
+        source_ss_code = _source_ss_code(step["filter"], eff_scope, ssget_x_expr)
         action_body = _build_action_body(step["action"], step["params"], count_only=False, wrap_undo=False)
         step_blocks.append(f"""    (if (not _abort)
       (progn
         {source_ss_code}
         (setq _scanned (if _src (sslength _src) 0))
-        (setq _matched (_aicmd:filter _src _lcols {lisp_list_str(types_upper)} {lisp_list_int(colors)} {lisp_list_str(exact_layers)} {lisp_list_str(wild_layers)} {lisp_str(text_contains)} {lisp_list_str(text_patterns)} {lisp_list_str(exclude_patterns)} {lisp_num(h_min)} {lisp_num(h_max)}))
+        (setq _matched (_aicmd:filter _src _lcols {lisp_list_str(types_upper)} {lisp_list_int(colors)} {lisp_list_int(not_colors)} {lisp_list_str(exact_layers)} {lisp_list_str(wild_layers)} {lisp_str(text_contains)} {lisp_list_str(text_patterns)} {lisp_list_str(exclude_patterns)} {lisp_num(h_min)} {lisp_num(h_max)}))
+        (setq *aicmd:prev* _matched)
         (setq _done 0 _skip 0 _msg "")
         (if (null _matched)
           (setq _results (cons (strcat "STEP|{idx}|EMPTY|0|0|" (itoa _scanned) "|0") _results))
@@ -1512,7 +1681,7 @@ def build_multi_exec_lisp(steps, eff_scope, out_file):
   (defun _aicmd:main (/ *error* _undo-open _doc _lcols _results _abort
                         _src _scanned _matched _ed
                         _done _skip _msg _sel _p0 _p1 _pairs _obj _old _new _pr
-                        _items _bb _sorted _bx _btop _idx _dx _dy _sp _ep _len _ux _uy _d)
+                        _items _bb _sorted _bx _btop _idx _dx _dy _sp _ep _len _ux _uy _d{program_locals()})
     (setq _undo-open nil _results nil _abort nil)
     (defun *error* (_err)
       (if (and _undo-open _doc)
@@ -1644,6 +1813,23 @@ def try_fast_parse(instruction):
                 "notes": [],
             }
 
+    # 2a) 除了[颜色][的][类型][以外/之外]，其他[的][类型]都改成[目标颜色]
+    m = re.fullmatch(rf"(?:除了|除去|除)?{_FAST_COLOR_PAT}(?:的|色)?{_FAST_TYPE_PAT}?(?:以外|之外)?的?[，,、 ]?(?:把)?(?:其他|其余|剩下|别)的?{_FAST_TYPE_PAT}?(?:全?部?|都)?(?:颜色)?(?:改成|改为|变成|改|设成|设为){_FAST_COLOR_PAT}", core)
+    if m and (core.startswith(("除", m.group(1))) and ("除" in core or "以外" in core or "之外" in core)):
+        ex_col = COLOR_NAME_TO_ACI.get(m.group(1))
+        tname = m.group(2) or m.group(3)
+        types = TYPE_ALIASES.get(tname) if tname else []
+        dst_col = COLOR_NAME_TO_ACI.get(m.group(4))
+        if ex_col and dst_col and ex_col != dst_col:
+            return {
+                "summary": f"除{m.group(1)}色外，其他{tname or '对象'}改为{m.group(4)}色",
+                "scope": scope,
+                "filter": {"types": types, "not_colors": [ex_col]},
+                "action": "SET_COLOR",
+                "params": {"color_index": dst_col},
+                "notes": [],
+            }
+
     # 2) [把[颜色][类型]] 改成 [目标颜色]
     m = re.fullmatch(rf"(?:把(?:{_FAST_COLOR_PAT}的?)?{_FAST_TYPE_PAT}?)?(?:全?部?)?(?:颜色)?(?:改成|改为|变成|变成|改|设成|设为){_FAST_COLOR_PAT}", core)
     if m and (m.group(1) or m.group(2) or core.startswith(("改", "变", "设", "颜色"))):
@@ -1706,6 +1892,7 @@ def try_fast_parse(instruction):
 
 
 def _plan_core(a, rep):
+    _reset_run_stats()
     work = Path(a.work)
     req_path = work / "request.txt"
     if not req_path.exists():
@@ -1728,9 +1915,11 @@ def _plan_core(a, rep):
     t0 = time.time()
     has_sel = bool(ctx and ctx["selected_count"] > 0)
     retried = False
+    full_retried = False
     if a.plan_json:
         raw_plan = json.loads(Path(a.plan_json).read_text(encoding="utf-8-sig"))
         provider_desc = "离线测试指令单"
+        _RUN_STATS.update(source="offline")
         try:
             plan = validate_and_normalize_plan(raw_plan, forced_scope=a.scope, instruction=instruction, has_selection=has_sel)
         except ValueError as err:
@@ -1746,6 +1935,7 @@ def _plan_core(a, rep):
                 lib_item = None
         if lib_item is not None:
             provider_desc = f"指令库「{lib_item['name']}」（免 AI）"
+            _RUN_STATS.update(source="library", library_name=lib_item["name"])
             try:
                 plan = validate_and_normalize_plan(lib_item["plan"], forced_scope=a.scope, instruction=instruction, has_selection=has_sel)
                 cmd_lib.touch(lib_item["name"], a.library)
@@ -1761,6 +1951,7 @@ def _plan_core(a, rep):
             pass
         elif fast_raw is not None:
             provider_desc = "本地极速解析（免 AI）"
+            _RUN_STATS.update(source="fast", library_name="")
             try:
                 plan = validate_and_normalize_plan(fast_raw, forced_scope=a.scope, instruction=instruction, has_selection=has_sel)
             except SafetyRejectionError as err:
@@ -1777,8 +1968,10 @@ def _plan_core(a, rep):
             base_prompt = build_user_prompt(instruction, ctx, a.scope)
             prompt = base_prompt
             last_err = ""
+            _RUN_STATS.update(source="ai", library_name="", provider=provider_desc)
             for attempt in (1, 2):
-                ai_text = base.ask_ai(prompt, settings, SYSTEM_PROMPT)
+                ai_text, usage = base.ask_ai_ex(prompt, settings, build_system_prompt(instruction))
+                _record_ai_usage(usage)
                 _AI_RAW_LOG.append(f"第 {attempt} 次 AI 原始返回（{provider_desc}）：\n{ai_text}")
                 try:
                     raw_plan = base.extract_json(ai_text)
@@ -1796,6 +1989,23 @@ def _plan_core(a, rep):
             if plan is None:
                 rep.add(f"AI 返回的指令单未通过校验：{last_err}")
                 return 1, None, app, doc
+            if plan["action"] == "NONE":
+                full_sys = build_system_prompt(instruction, full=True)
+                if full_sys != build_system_prompt(instruction):
+                    ai_text, usage = base.ask_ai_ex(
+                        base_prompt + "\n\n上一次你判断无法完成。现在已附上全部插件命令清单，请再判断一次："
+                        "能用内置动作、指令集小程序或清单里的插件命令完成就输出对应指令单，确实做不到再返回 NONE。",
+                        settings, full_sys)
+                    _record_ai_usage(usage)
+                    _AI_RAW_LOG.append(f"带全部插件命令重问的 AI 原始返回（{provider_desc}）：\n{ai_text}")
+                    try:
+                        plan2 = validate_and_normalize_plan(base.extract_json(ai_text), forced_scope=a.scope,
+                                                            instruction=instruction, has_selection=has_sel)
+                        if plan2["action"] != "NONE":
+                            plan = plan2
+                            full_retried = True
+                    except (ValueError, json.JSONDecodeError):
+                        pass
 
     # 在 plan 阶段即固化实际作用范围，防止后续 exec 刷新选区丢失时被扩大到全图
     eff_scope = resolve_effective_scope(plan, has_sel)
@@ -1810,12 +2020,16 @@ def _plan_core(a, rep):
     (work / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
     write_text(work / "plan_preview.txt", format_plan_text(plan, eff_scope=eff_scope))
 
-    retry_note = "，校验重问 1 次" if retried else ""
+    retry_note = ("，校验重问 1 次" if retried else "") + ("，带全部插件命令重问 1 次" if full_retried else "")
+    _RUN_STATS["summary"] = plan.get("summary", "")
     if plan["action"] == "NONE":
         rep.add(f"暂不支持该指令（{provider_desc}，用时 {plan['_meta']['elapsed']} 秒{retry_note}）：{plan['summary']}")
         return 1, plan, app, doc
 
     rep.add(f"解析完成（{provider_desc}，用时 {plan['_meta']['elapsed']} 秒{retry_note}）：{plan['summary']}")
+    if _RUN_STATS["ai_calls"] and (_RUN_STATS["input_tokens"] or _RUN_STATS["output_tokens"]):
+        rep.add(f"本次 AI 用量：调用 {_RUN_STATS['ai_calls']} 次，输入 {_RUN_STATS['input_tokens']} 词元，"
+                f"输出 {_RUN_STATS['output_tokens']} 词元。收藏这条指令后再用可免 AI。")
     return 0, plan, app, doc
 
 
@@ -1851,7 +2065,9 @@ def _prepare_confirm_return(work, plan, eff_scope, doc, rep, extra_reason=""):
     for idx, st in risky:
         act_name = st["params"].get("command", "DELETE") if st["action"] == "RUN_COMMAND" else "DELETE"
         line = f"第 {idx} 步：{act_name}（{st['summary']}）"
-        if doc is not None:
+        if st["filter"].get("from_previous"):
+            line += " — 作用于上一步命中的对象，数量以执行时为准"
+        elif doc is not None:
             try:
                 matched_cnt, scanned_cnt = preflight_count_in_cad(doc, st, eff_scope, work)
                 if matched_cnt >= 0:
@@ -1992,7 +2208,8 @@ def _exec_multi_sequence(work, steps, eff_scope, app, doc, cur_doc, t0, rep):
                     had_error = True
                     total_done += done
                     break
-                step_logs.append(f"  {idx}. {step['summary']}：已选中 {done} 个对象并调用「{follow_cmd}」（候选 {scanned}）")
+                wait_note = "，请到 CAD 里按命令行提示继续点选或输入" if plugin_is_interactive(follow_cmd) else ""
+                step_logs.append(f"  {idx}. {step['summary']}：已选中 {done} 个对象并调用「{follow_cmd}」（候选 {scanned}）{wait_note}")
             else:
                 step_logs.append(f"  {idx}. {step['summary']}：已高亮选中 {done} 个对象（候选 {scanned}）")
             total_done += done
@@ -2099,7 +2316,7 @@ def _exec_core(a, rep, app=None, doc=None, from_run=False):
 
     if is_multi_step(plan):
         steps = get_plan_steps(plan)
-        if all(s["action"] in DIRECT_MODIFY_ACTIONS for s in steps):
+        if all(is_direct_modify(s["action"]) for s in steps):
             return _exec_multi_pure_modify(work, steps, eff_scope, doc, cur_doc, t0, rep)
         return _exec_multi_sequence(work, steps, eff_scope, app, doc, cur_doc, t0, rep)
 
@@ -2133,7 +2350,10 @@ def _exec_core(a, rep, app=None, doc=None, from_run=False):
             sel_mod.wait_idle(doc, seconds=4)
             sel_mod.com_retry(lambda: doc.SendCommand(f"{follow_cmd}\n"))
         _bring_cad_foreground(app)
-        if follow_cmd:
+        if follow_cmd and plugin_is_interactive(follow_cmd):
+            rep.add(f"已选中 {done} 个对象并调用 CAD 命令「{follow_cmd}」。这个命令需要你到 CAD 里按命令行提示继续点选或输入，"
+                    "完成后以 CAD 中的结果为准。（撤销以该命令自身撤销组为准）")
+        elif follow_cmd:
             rep.add(f"已选中 {done} 个对象并调用 CAD 命令「{follow_cmd}」执行。（撤销以该命令自身撤销组为准）")
         else:
             rep.add(f"已在 CAD 中高亮选中 {done} 个对象。")
@@ -2144,7 +2364,7 @@ def _exec_core(a, rep, app=None, doc=None, from_run=False):
     skip = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
     scanned = parts[3] if len(parts) > 3 else "0"
     matched = parts[4] if len(parts) > 4 else str(done)
-    msg = f"已执行「{ACTION_LABELS.get(plan['action'], plan['action'])}」：处理 {done} 个对象"
+    msg = f"已执行「{action_label(plan['action'])}」：处理 {done} 个对象"
     if skip:
         msg += f"，跳过 {skip} 个不适用对象"
     msg += "。（本次操作为一个撤销组，在 CAD 里按一次 U 即可恢复。）"
@@ -2200,6 +2420,106 @@ def append_run_log(a, code, rep, t_start=0.0):
         pass
 
 
+# ---------- 使用统计（结构化，一行一条 JSON，供 tools/cad_cmd_stats.py 分析哪些指令最常用、该固定成免 AI） ----------
+STATS_LOG_MAX_BYTES = 5 * 1024 * 1024
+_RUN_STATS = {"source": "", "library_name": "", "provider": "", "summary": "",
+              "ai_calls": 0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "ai_seconds": 0.0}
+
+
+def _reset_run_stats():
+    _RUN_STATS.update(source="", library_name="", provider="", summary="",
+                      ai_calls=0, input_tokens=0, output_tokens=0, thinking_tokens=0, ai_seconds=0.0)
+
+
+def stats_log_path():
+    root = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    return Path(root) / "AutoHotkeyPanel" / "cad-ai-command-stats.jsonl"
+
+
+def _record_ai_usage(usage):
+    usage = usage or {}
+    _RUN_STATS["ai_calls"] += 1
+    for key in ("input_tokens", "output_tokens", "thinking_tokens"):
+        value = usage.get(key)
+        if isinstance(value, (int, float)):
+            _RUN_STATS[key] += int(value)
+    if isinstance(usage.get("elapsed"), (int, float)):
+        _RUN_STATS["ai_seconds"] += float(usage["elapsed"])
+
+
+def _source_from_provider(provider):
+    provider = provider or ""
+    if provider.startswith("指令库"):
+        return "library"
+    if provider.startswith("本地极速解析"):
+        return "fast"
+    if provider.startswith("离线测试"):
+        return "offline"
+    return "ai" if provider else ""
+
+
+def plan_signature(plan):
+    """同一流程的指纹：去掉摘要、备注、作用范围和运行期信息后的指令单（不同说法解析成同一流程时指纹相同）。"""
+    if not isinstance(plan, dict):
+        return ""
+    core = {k: v for k, v in plan.items() if not str(k).startswith("_") and k not in ("summary", "notes", "scope")}
+    if isinstance(core.get("steps"), list):
+        core["steps"] = [{k: v for k, v in st.items() if k not in ("summary", "notes")} if isinstance(st, dict) else st
+                         for st in core["steps"]]
+    return json.dumps(core, ensure_ascii=False, sort_keys=True)
+
+
+def append_stats_log(a, code, t_start):
+    """每次运行追加一行 JSON：时间、动作、退出码、指令原文、来源（library/fast/ai）、AI 调用次数与词元、指令单指纹。
+    run / exec 成功时连同（去掉运行期信息的）指令单一起记下，之后可直接“固定”为免 AI。失败不影响执行。"""
+    try:
+        work = Path(a.work)
+        rec = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "action": a.action, "code": code,
+               "seconds": round(time.time() - t_start, 2)}
+        req = work / "request.txt"
+        instruction = req.read_text(encoding="utf-8-sig").strip() if req.exists() else ""
+        plan = None
+        plan_path = work / "plan.json"
+        if plan_path.exists():
+            try:
+                plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                plan = None
+        meta = (plan or {}).get("_meta") or {}
+        if a.action == "exec":
+            # exec 用的是之前解析好的指令单：原文与来源以 plan.json 为准
+            instruction = meta.get("instruction") or instruction
+            rec["source"] = _source_from_provider(meta.get("provider"))
+            rec["provider"] = meta.get("provider", "")
+        else:
+            rec["source"] = _RUN_STATS["source"]
+            rec["provider"] = _RUN_STATS["provider"] or meta.get("provider", "")
+            if a.action in ("plan", "run") and plan is not None and plan_path.stat().st_mtime < t_start - 1:
+                plan = None  # 这次没解析成功，留下的是旧单子
+        rec["instruction"] = instruction
+        rec["library_name"] = _RUN_STATS["library_name"]
+        for key in ("ai_calls", "input_tokens", "output_tokens", "thinking_tokens"):
+            rec[key] = _RUN_STATS[key]
+        rec["ai_seconds"] = round(_RUN_STATS["ai_seconds"], 2)
+        if plan is not None:
+            rec["summary"] = plan.get("summary", "")
+            rec["signature"] = plan_signature(plan)
+            if a.action in ("run", "exec") and code == 0 and str(plan.get("action", "")).upper() != "NONE":
+                rec["plan"] = {k: v for k, v in plan.items() if not str(k).startswith("_")}
+        rec["doc"] = meta.get("doc", "")
+        log = stats_log_path()
+        log.parent.mkdir(parents=True, exist_ok=True)
+        if log.exists() and log.stat().st_size > STATS_LOG_MAX_BYTES:
+            old = log.with_suffix(".jsonl.old")
+            if old.exists():
+                old.unlink()
+            log.rename(old)
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser(description="AI 执行 CAD 指令（自动化面板）")
     ap.add_argument("action", choices=["plan", "exec", "run"])
@@ -2223,9 +2543,14 @@ def main():
         code = 2
     rep.save()
     append_run_log(a, code, rep, t_start)
+    append_stats_log(a, code, t_start)
     write_text(Path(a.work) / "status.txt", str(code))
     print("\n".join(rep.lines))
     sys.exit(code)
+
+
+# 不含插件清单的基础说明（实际调用 AI 时用 build_system_prompt(指令) 按指令附上相关插件命令）
+SYSTEM_PROMPT = build_base_prompt()
 
 
 if __name__ == "__main__":

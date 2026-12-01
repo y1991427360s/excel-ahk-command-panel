@@ -1,0 +1,13 @@
+{
+  "name": "ARRANGE",
+  "kind": "builtin",
+  "order": 80,
+  "title": "文字等距排列",
+  "description": "把筛选出的文字从上到下按固定行距排列。",
+  "prompt": "{\"spacing\": 正数，未说明则 5}",
+  "examples": [
+    "文字按 5 等距排列"
+  ],
+  "modify": true,
+  "confirm": false
+}

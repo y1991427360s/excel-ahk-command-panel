@@ -165,7 +165,7 @@ class MiniCadEnv:
         self.highlighted = []
         self.undo_events = []
         self.files = {}
-        self.g = {"t": True, "nil": None, "*aicmd:ss*": list(self.pickfirst)}
+        self.g = {"t": True, "nil": None, "pi": math.pi, "*aicmd:ss*": list(self.pickfirst)}
         self.funs = {}
 
     def run(self, code):
@@ -518,6 +518,13 @@ class MiniCadEnv:
             new_dxf.append((62, int(a[1])))
             ent["dxf"] = new_dxf
             return None
+        if name == "vla-put-rotation":
+            ent = self.entities.get(a[0])
+            lay = next((p[1] for p in ent["dxf"] if p[0] == 8), "0")
+            if str(lay).upper() in self.locked_layers:
+                raise LispRuntimeError("Object is on a locked layer")
+            ent["dxf"] = [(c, v) for c, v in ent["dxf"] if c != 50] + [(50, float(a[1]))]
+            return None
         if name == "vla-move":
             ent = self.entities[a[0]]
             lay = next((p[1] for p in ent["dxf"] if p[0] == 8), "0")
@@ -740,6 +747,38 @@ class TestGeneratedLispExecution(unittest.TestCase):
         self.assertEqual(plan["filter"]["types"], ["TEXT", "MTEXT"])
         self.assertIn("排除文字包含“N”", mod.format_plan_text(plan))
 
+    def test_exclude_colors_filter_in_real_lisp(self):
+        # 用户原话：除了红色的，其他都改成白色
+        entities = [
+            {"id": "E1", "dxf": [(-1, "E1"), (0, "TEXT"), (8, "0"), (62, 4), (1, "IA1U-101")]},
+            {"id": "E2", "dxf": [(-1, "E2"), (0, "TEXT"), (8, "0"), (62, 1), (1, "ZL-01")]},
+            {"id": "E3", "dxf": [(-1, "E3"), (0, "TEXT"), (8, "RED_LAY"), (1, "ZL-02")]},
+            {"id": "E4", "dxf": [(-1, "E4"), (0, "LINE"), (8, "0"), (62, 4)]},
+            {"id": "E5", "dxf": [(-1, "E5"), (0, "MTEXT"), (8, "RED_LAY"), (62, 3), (1, "X")]},
+        ]
+        layers = [("0", 7), ("RED_LAY", 1)]
+        cases = [
+            ({"not_colors": [1]}, ["E1", "E4", "E5"]),
+            ({"types": ["TEXT", "MTEXT"], "not_colors": ["红"]}, ["E1", "E5"]),
+            ({"not_colors": [256]}, ["E1", "E2", "E4", "E5"]),
+            ({"colors": [4, 1], "not_colors": [1]}, ["E1", "E4"]),
+        ]
+        for flt, expected in cases:
+            env = MiniCadEnv(entities, layers=layers)
+            plan = mod.validate_and_normalize_plan({"action": "SELECT", "scope": "selection", "filter": flt})
+            env.run(mod.build_exec_lisp(plan, "selection", "C:/tmp/out.txt"))
+            self.assertEqual(env.highlighted, expected, flt)
+        with self.assertRaises(ValueError):
+            mod.validate_and_normalize_plan({"action": "SELECT", "scope": "selection",
+                                             "filter": {"colors": [1], "not_colors": [1]}})
+        p = mod.try_fast_parse("除了红色的，其他都改成白色")
+        self.assertEqual(p["action"], "SET_COLOR")
+        self.assertEqual(p["filter"]["not_colors"], [1])
+        self.assertEqual(p["params"]["color_index"], 7)
+        plan = mod.validate_and_normalize_plan(p, has_selection=True)
+        self.assertIn("排除颜色=", mod.format_plan_text(plan))
+        self.assertEqual(mod.try_fast_parse("除了红色的字，其他字都改成白色")["filter"]["types"], ["TEXT", "MTEXT"])
+
     def test_abc_phase_without_n_on_user_sample(self):
         texts = ("N600、A640I-B、B640I-B、C640I-B、6-36U1D:2、6-36U4D:1、6-36U2D:8、2UT-A441、2UT-N441、"
                  "1UIIA-A421、1UIIA-N421、2UBY-C421、2UBY-N421、2SVG-B421、5UIIB-A421、5UIIB-N421").split("、")
@@ -868,7 +907,7 @@ class TestGeneratedLispExecution(unittest.TestCase):
             fake_settings = {"provider": "openai", "base_url": "http://x", "model": "m", "api_key": "k"}
             forbidden_reply = json.dumps({"action": "RUN_COMMAND", "params": {"command": "QUIT"}})
             with mock.patch.object(mod.base, "load_settings", return_value=fake_settings), \
-                 mock.patch.object(mod.base, "ask_ai", return_value=forbidden_reply) as mock_ask:
+                 mock.patch.object(mod.base, "ask_ai_ex", return_value=(forbidden_reply, {})) as mock_ask:
                 code, plan, _, _ = mod._plan_core(args, rep)
             self.assertEqual(code, 1)
             self.assertIsNone(plan)
@@ -907,7 +946,7 @@ class TestGeneratedLispExecution(unittest.TestCase):
                 plan_json=None, offline=True,
             )
             rep = mod.sel_mod.Report(work / "report.txt")
-            with mock.patch.object(mod.base, "ask_ai") as mock_ask:
+            with mock.patch.object(mod.base, "ask_ai_ex") as mock_ask:
                 code, plan, _, _ = mod._plan_core(args, rep)
             self.assertEqual(code, 1)
             self.assertIsNone(plan)
@@ -1004,7 +1043,7 @@ class TestMultiStepCommands(unittest.TestCase):
                 ]
             })
             with mock.patch.object(mod.base, "load_settings", return_value=fake_settings), \
-                 mock.patch.object(mod.base, "ask_ai", return_value=bad_reply) as mock_ask:
+                 mock.patch.object(mod.base, "ask_ai_ex", return_value=(bad_reply, {})) as mock_ask:
                 code, plan, _, _ = mod._plan_core(args, rep)
             self.assertEqual(code, 1)
             self.assertIsNone(plan)
@@ -1126,7 +1165,7 @@ class TestMultiStepCommands(unittest.TestCase):
             with mock.patch.object(mod, "capture_cad_context", return_value=({"app": "zwcad", "doc": "C:\\a.dwg", "selected_count": 6}, fake_app, fake_doc)), \
                  mock.patch.object(mod.base, "load_settings", return_value=fake_settings), \
                  mock.patch.object(mod.base, "describe_settings", return_value="Anthropic 兼容接口 · deepseek-flash"), \
-                 mock.patch.object(mod.base, "ask_ai", return_value=ai_reply), \
+                 mock.patch.object(mod.base, "ask_ai_ex", return_value=(ai_reply, {"input_tokens": 1200, "output_tokens": 90, "elapsed": 1.5})), \
                  mock.patch.object(mod, "run_lisp_in_cad", side_effect=["SELECTED|3|6|3", "SELECTED|3|6|3"]) as mock_lisp, \
                  mock.patch.object(mod, "_wait_after_cad_command", return_value=True) as mock_wait, \
                  mock.patch.object(mod, "_bring_cad_foreground"):
@@ -1267,7 +1306,7 @@ class TestCommandLibrary(unittest.TestCase):
                 (work / "plan.json").unlink()
                 (work / "request.txt").write_text(text, encoding="utf-8")
                 rep = FakeReport()
-                with mock.patch.object(mod.base, "ask_ai", side_effect=AssertionError("不应调用 AI")):
+                with mock.patch.object(mod.base, "ask_ai_ex", side_effect=AssertionError("不应调用 AI")):
                     self.assertEqual(mod.cmd_plan(self._args(work, library), rep), 0)
                 self.assertIn("指令库「删末位123」", "\n".join(rep.lines))
                 hit = json.loads((work / "plan.json").read_text(encoding="utf-8"))
@@ -1288,11 +1327,220 @@ class TestCommandLibrary(unittest.TestCase):
                 ensure_ascii=False), encoding="utf-8")
             (work / "request.txt").write_text("关掉CAD", encoding="utf-8")
             rep = FakeReport()
-            with mock.patch.object(mod.base, "ask_ai", side_effect=AssertionError("不应调用 AI")):
+            with mock.patch.object(mod.base, "ask_ai_ex", side_effect=AssertionError("不应调用 AI")):
                 self.assertEqual(mod.cmd_plan(self._args(work, library), rep), 1)
             self.assertFalse((work / "plan.json").exists())
             self.assertIn("未通过安全校验", "\n".join(rep.lines))
 
+
+
+# ---------------- 指令集（tools/cad_programs）与插件命令自动登记 ----------------
+class TestProgramRegistry(unittest.TestCase):
+    def test_registry_covers_builtins_and_prompt_is_generated(self):
+        progs = mod.programs()
+        for name in mod.BUILTIN_ACTIONS - {"NONE"}:
+            self.assertIn(name, progs)
+            self.assertEqual(progs[name]["kind"], "builtin")
+            self.assertIn(f"   - {name}: ", mod.SYSTEM_PROMPT)
+        self.assertIn("SET_ROTATION", mod.allowed_actions())
+        self.assertIn("SET_ROTATION", mod.SYSTEM_PROMPT)
+        self.assertNotIn("__ACTIONS__", mod.SYSTEM_PROMPT)
+        self.assertNotIn("__PARAMS__", mod.SYSTEM_PROMPT)
+
+    def test_lisp_program_validation_and_real_lisp(self):
+        plan = mod.validate_and_normalize_plan({"action": "SET_ROTATION", "scope": "selection",
+                                                "filter": {"colors": [4]}, "params": {"angle": "90"}})
+        self.assertEqual(plan["params"], {"angle": 90.0})
+        self.assertEqual(plan["filter"]["types"], ["TEXT", "MTEXT"])
+        self.assertIn("修改文字旋转角度（角度=90.0）", mod.format_plan_text(plan))
+        self.assertTrue(mod.is_direct_modify("SET_ROTATION"))
+        for bad in ({}, {"angle": 999}, {"angle": "abc"}):
+            with self.assertRaises(ValueError):
+                mod.validate_and_normalize_plan({"action": "SET_ROTATION", "params": bad})
+        entities = [
+            {"id": "E1", "dxf": [(-1, "E1"), (0, "TEXT"), (8, "0"), (62, 4), (1, "A")]},
+            {"id": "E2", "dxf": [(-1, "E2"), (0, "TEXT"), (8, "LOCK"), (62, 4), (1, "B")]},
+            {"id": "E3", "dxf": [(-1, "E3"), (0, "TEXT"), (8, "0"), (62, 7), (1, "C")]},
+        ]
+        env = MiniCadEnv(entities, layers=[("0", 7), ("LOCK", 7)], locked_layers={"LOCK"})
+        env.run(mod.build_exec_lisp(plan, "selection", "C:/tmp/out.txt"))
+        self.assertEqual(env.files["C:/tmp/out.txt"], ["OK|1|1|3|2"])
+        self.assertAlmostEqual(dict(env.entities["E1"]["dxf"])[50], math.pi / 2)
+        self.assertNotIn(50, dict(env.entities["E3"]["dxf"]))
+        self.assertEqual(env.undo_events, ["START", "END"])
+        # 多步：内置动作 + 指令集小程序，走同一个撤销组
+        multi = mod.validate_and_normalize_plan({"scope": "selection", "steps": [
+            {"action": "SET_ROTATION", "filter": {}, "params": {"angle": 0}},
+            {"action": "SET_COLOR", "filter": {"colors": [4]}, "params": {"color_index": 7}}]})
+        self.assertTrue(all(mod.is_direct_modify(s["action"]) for s in multi["steps"]))
+        code = mod.build_multi_exec_lisp(multi["steps"], "selection", "C:/tmp/m.txt")
+        self.assertEqual(code.count("("), code.count(")"))
+
+    def test_lisp_template_safety_checks(self):
+        import cad_programs as prog_mod
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for name in mod.BUILTIN_ACTIONS - {"NONE"}:
+                (d / f"{name}.json").write_text(json.dumps({"name": name, "kind": "builtin"}), encoding="utf-8")
+            spec = {"name": "BAD_ONE", "kind": "lisp", "params": {"n": {"type": "number"}}}
+            (d / "BAD_ONE.json").write_text(json.dumps(spec), encoding="utf-8")
+            for body in ('(command "_.ERASE" _e "")', "(setq _x {{m}})", "(setq _x (1+ 1)"):
+                (d / "BAD_ONE.lsp").write_text(body, encoding="utf-8")
+                prog_mod._CACHE.update(key=None, programs=None)
+                with self.assertRaises(ValueError):
+                    prog_mod.load_programs(mod.BUILTIN_ACTIONS - {"NONE"}, folder=d)
+            (d / "BAD_ONE.lsp").write_text('(princ "command (open x)") (setq _x {{n}})', encoding="utf-8")
+            prog_mod._CACHE.update(key=None, programs=None)
+            progs = prog_mod.load_programs(mod.BUILTIN_ACTIONS - {"NONE"}, folder=d)
+            self.assertIn("BAD_ONE", progs)
+            (d / "SET_COLOR.json").unlink()
+            prog_mod._CACHE.update(key=None, programs=None)
+            with self.assertRaises(ValueError):
+                prog_mod.load_programs(mod.BUILTIN_ACTIONS - {"NONE"}, folder=d)
+        prog_mod._CACHE.update(key=None, programs=None)
+
+    def test_plugin_index_parse_scan_and_pick(self):
+        import cad_plugin_commands as plug
+        md = "| 命令 | 文件 | 行号 | 功能 |\n|---|---|---|---|\n" \
+             "| `AB` | AA整合版本.lsp | 19384 | 在每个选中文字末尾增加文字（空输入使用剪贴板）。 |\n" \
+             "| `0` | AA整合版本.lsp | 22413 | 将所选对象中的文字旋转角度统一改为 0 度。 |\n" \
+             "| `YT` | AA整合版本.lsp | 1 | 把选中对象里的单行/多行文字改为青色，只改文字颜色。 |\n"
+        cmds = plug.parse_index_md(md)
+        self.assertEqual(sorted(cmds), ["0", "AB", "YT"])
+        picked = [c["name"] for c in plug.pick_relevant(cmds, "每个文字末尾增加一个A")]
+        self.assertEqual(picked[0], "AB")
+        self.assertNotIn("YT", picked)
+        self.assertEqual([c["name"] for c in plug.pick_relevant(cmds, "选中后执行 yt")], ["YT"])
+        self.assertEqual(plug.pick_relevant(cmds, "随便说点什么"), [])
+        lsp = ";; 统计同名块数量\n(defun c:TJK (/ a) (princ))\n(defun C:zz () nil)\n"
+        scanned = plug.scan_lsp(lsp)
+        self.assertEqual(scanned["TJK"]["desc"], "统计同名块数量")
+        self.assertIn("ZZ", scanned)
+        with mock.patch.object(mod.plugin_mod, "load_commands", return_value=cmds):
+            sp = mod.build_system_prompt("每个文字末尾增加一个A")
+            self.assertIn("   - AB：在每个选中文字末尾增加文字", sp)
+            plan = mod.validate_and_normalize_plan({"action": "RUN_COMMAND", "params": {"command": "ab"}})
+            self.assertIn("在每个选中文字末尾增加文字", mod.format_plan_text(plan))
+            self.assertTrue(mod.is_confirm_required(plan))
+        with mock.patch.object(mod.plugin_mod, "load_commands", side_effect=OSError("x")):
+            self.assertEqual(mod.build_system_prompt("x"), mod.SYSTEM_PROMPT)
+
+    def test_interactive_detection_from_source_and_keywords(self):
+        import cad_plugin_commands as plug
+        lsp = "\n".join([
+            "(defun _pick (/ p) (setq p (getpoint \"\\n点\")) p)",
+            "(defun _mid () (_pick))",
+            "(defun c:AA () (_mid) (princ))",
+            "(defun c:BB (/ ss) (setq ss (ssget)) ; getreal 只是注释\n (princ \"getreal\"))",
+            "(defun c:CC () (setq x (getreal)) (princ))",
+        ])
+        self.assertEqual(plug.analyze_interactive(lsp), {"AA", "CC"})
+        self.assertTrue(plug.keyword_interactive("连续多次选择对象（空回车结束）"))
+        self.assertFalse(plug.keyword_interactive("提取选中文字并复制到剪贴板"))
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "AA整合版本.lsp").write_text(lsp, encoding="utf-8")
+            (d / "命令索引.md").write_text(
+                "| `AA` | AA整合版本.lsp | 3 | 甲 |\n| `BB` | AA整合版本.lsp | 4 | 乙 |\n| `DD` | x.lsp | 1 | 点选两条线 |\n",
+                encoding="utf-8")
+            cache = d / "cache.json"
+            plug._CACHE.update(key=None, commands=None)
+            cmds = plug.load_commands(folder=d, disk_cache=cache)
+            self.assertEqual({n for n, c in cmds.items() if c["interactive"]}, {"AA", "DD"})
+            self.assertTrue(cache.exists())
+            plug._CACHE.update(key=None, commands=None)
+            self.assertEqual(plug.load_commands(folder=d, disk_cache=cache), cmds)
+            self.assertIn("AA【需交互】：甲", plug.prompt_row(cmds["AA"]))
+        plug._CACHE.update(key=None, commands=None)
+
+    def test_interactive_plugin_only_allowed_as_last_step(self):
+        cmds = {"TJK": {"name": "TJK", "file": "", "desc": "点选块统计同名块", "interactive": True},
+                "ZUO": {"name": "ZUO", "file": "", "desc": "左对齐", "interactive": False}}
+        with mock.patch.object(mod.plugin_mod, "load_commands", return_value=cmds):
+            with self.assertRaises(ValueError):
+                mod.validate_and_normalize_plan({"steps": [
+                    {"action": "RUN_COMMAND", "params": {"command": "TJK"}},
+                    {"action": "SET_COLOR", "params": {"color_index": 1}}]})
+            ok = mod.validate_and_normalize_plan({"steps": [
+                {"action": "RUN_COMMAND", "params": {"command": "ZUO"}},
+                {"action": "RUN_COMMAND", "params": {"command": "TJK"}}]})
+            self.assertEqual(len(ok["steps"]), 2)
+            self.assertIn("需在 CAD 中继续点选或输入", mod.format_plan_text(ok))
+            self.assertIn("TJK【需交互】", mod.build_system_prompt("统计 TJK"))
+
+    def test_from_previous_keeps_original_targets(self):
+        # 用户原话：把青色文字改成白色，再把它们字高改 3（第 2 步不能按“青色”重新筛）
+        entities = [
+            {"id": "E1", "dxf": [(-1, "E1"), (0, "TEXT"), (8, "0"), (62, 4), (40, 2.5), (1, "A")]},
+            {"id": "E2", "dxf": [(-1, "E2"), (0, "TEXT"), (8, "0"), (62, 7), (40, 2.5), (1, "B")]},
+            {"id": "E3", "dxf": [(-1, "E3"), (0, "TEXT"), (8, "0"), (62, 4), (40, 2.5), (1, "C")]},
+        ]
+        plan = mod.validate_and_normalize_plan({"scope": "selection", "steps": [
+            {"action": "SET_COLOR", "filter": {"types": ["TEXT"], "colors": [4], "from_previous": True},
+             "params": {"color_index": 7}},
+            {"action": "SET_HEIGHT", "filter": {"from_previous": True}, "params": {"height": 3}}]})
+        self.assertFalse(plan["steps"][0]["filter"]["from_previous"])
+        self.assertTrue(plan["steps"][1]["filter"]["from_previous"])
+        self.assertIn("沿用上一步命中的对象", mod.format_plan_text(plan))
+        # 一次 LISP 执行（纯修改多步）
+        import copy
+        env = MiniCadEnv(copy.deepcopy(entities), layers=[("0", 7)])
+        env.run(mod.build_multi_exec_lisp(plan["steps"], "selection", "C:/tmp/m.txt"))
+        heights = {k: dict(e["dxf"])[40] for k, e in env.entities.items()}
+        self.assertEqual(heights, {"E1": 3.0, "E2": 2.5, "E3": 3.0})
+        self.assertEqual({k: dict(e["dxf"])[62] for k, e in env.entities.items()}, {"E1": 7, "E2": 7, "E3": 7})
+        # 逐步执行（含插件命令时的顺序路径）：上一步命中跨 LISP 调用保留；只计数预检不覆盖
+        env2 = MiniCadEnv(copy.deepcopy(entities), layers=[("0", 7)])
+        env2.run(mod.build_exec_lisp(plan["steps"][0], "selection", "C:/tmp/1.txt"))
+        env2.run(mod.build_exec_lisp(plan["steps"][0], "selection", "C:/tmp/c.txt", count_only=True))
+        env2.run(mod.build_exec_lisp(plan["steps"][1], "selection", "C:/tmp/2.txt"))
+        self.assertEqual(env2.files["C:/tmp/2.txt"], ["OK|2|0|2|2"])
+        # 单步指令不允许沿用上一步
+        single = mod.validate_and_normalize_plan({"action": "SET_HEIGHT", "filter": {"from_previous": True},
+                                                  "params": {"height": 3}})
+        self.assertFalse(single["filter"]["from_previous"])
+
+    def test_none_answer_retries_once_with_full_plugin_list(self):
+        import argparse
+        cmds = {f"P{i}": {"name": f"P{i}", "file": "", "desc": f"功能{i}", "interactive": False} for i in range(40)}
+        cmds["BK"] = {"name": "BK", "file": "", "desc": "只保留最后一对括号内的内容", "interactive": False}
+        replies = [
+            (json.dumps({"action": "NONE", "summary": "做不到"}), {}),
+            (json.dumps({"action": "RUN_COMMAND", "params": {"command": "BK"}, "summary": "去括号"}), {}),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            (work / "request.txt").write_text("去掉文字两边多余的东西", encoding="utf-8")
+            args = argparse.Namespace(work=str(work), config="", scope="auto", app="zwcad",
+                                      plan_json=None, offline=True, no_library=True)
+            rep = mod.sel_mod.Report(work / "report.txt")
+            fake_settings = {"provider": "openai", "base_url": "http://x", "model": "m", "api_key": "k"}
+            with mock.patch.object(mod.base, "load_settings", return_value=fake_settings), \
+                 mock.patch.object(mod.plugin_mod, "load_commands", return_value=cmds), \
+                 mock.patch.object(mod.base, "ask_ai_ex", side_effect=replies) as mock_ask:
+                code, plan, _, _ = mod._plan_core(args, rep)
+            self.assertEqual(code, 0)
+            self.assertEqual(plan["params"]["command"], "BK")
+            self.assertEqual(mock_ask.call_count, 2)
+            self.assertNotIn("全部插件命令清单", mock_ask.call_args_list[0].args[2])
+            self.assertIn("全部插件命令清单", mock_ask.call_args_list[1].args[2])
+            self.assertIn("   - P39：功能39", mock_ask.call_args_list[1].args[2])
+            self.assertTrue(any("带全部插件命令重问 1 次" in ln for ln in rep.lines))
+        # 重问仍是 NONE：保留“不支持”结论，不再继续调用
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            (work / "request.txt").write_text("帮我画一只猫", encoding="utf-8")
+            args = argparse.Namespace(work=str(work), config="", scope="auto", app="zwcad",
+                                      plan_json=None, offline=True, no_library=True)
+            rep = mod.sel_mod.Report(work / "report.txt")
+            none = (json.dumps({"action": "NONE", "summary": "做不到"}), {})
+            with mock.patch.object(mod.base, "load_settings", return_value=fake_settings), \
+                 mock.patch.object(mod.plugin_mod, "load_commands", return_value=cmds), \
+                 mock.patch.object(mod.base, "ask_ai_ex", side_effect=[none, none]) as mock_ask:
+                code, plan, _, _ = mod._plan_core(args, rep)
+            self.assertEqual(code, 1)
+            self.assertEqual(plan["action"], "NONE")
+            self.assertEqual(mock_ask.call_count, 2)
 
 if __name__ == "__main__":
     unittest.main()

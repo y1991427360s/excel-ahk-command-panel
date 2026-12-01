@@ -1,0 +1,13 @@
+{
+  "name": "LINE_EDIT",
+  "kind": "builtin",
+  "order": 110,
+  "title": "直线延长/缩短",
+  "description": "把筛选出的直线向某一侧延长或缩短。",
+  "prompt": "{\"mode\": \"EXTEND\" | \"SHORTEN\", \"side\": \"LEFT\" | \"RIGHT\" | \"UP\" | \"DOWN\", \"distance\": 正数}",
+  "examples": [
+    "直线向右延长 5"
+  ],
+  "modify": true,
+  "confirm": false
+}

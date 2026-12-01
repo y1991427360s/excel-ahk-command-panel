@@ -1,0 +1,13 @@
+{
+  "name": "SET_WIDTH",
+  "kind": "builtin",
+  "order": 50,
+  "title": "修改宽度比例",
+  "description": "把筛选出的单行文字宽度比例改成指定值。",
+  "prompt": "{\"width_factor\": 正数}",
+  "examples": [
+    "宽比改 0.7"
+  ],
+  "modify": true,
+  "confirm": false
+}

@@ -1,0 +1,14 @@
+{
+  "name": "SET_COLOR",
+  "kind": "builtin",
+  "order": 30,
+  "title": "修改颜色",
+  "description": "把筛选出的对象改成指定 ACI 颜色。",
+  "prompt": "{\"color_index\": 1~256 的整数}",
+  "examples": [
+    "把青色的字改成白色",
+    "除了红色的，其他都改成白色"
+  ],
+  "modify": true,
+  "confirm": false
+}

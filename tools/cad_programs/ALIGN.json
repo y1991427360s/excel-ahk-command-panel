@@ -1,0 +1,13 @@
+{
+  "name": "ALIGN",
+  "kind": "builtin",
+  "order": 70,
+  "title": "文字对齐（插件命令）",
+  "description": "选中文字并调用插件 ZUO/YOU/SHANG/XIA/ZHONG 对齐。",
+  "prompt": "{\"direction\": \"LEFT\" | \"RIGHT\" | \"TOP\" | \"BOTTOM\" | \"CENTER\"}（程序会自动限定文字类型并调用插件 ZUO/YOU/SHANG/XIA/ZHONG 命令）",
+  "examples": [
+    "青色的字上对齐"
+  ],
+  "modify": false,
+  "confirm": false
+}
